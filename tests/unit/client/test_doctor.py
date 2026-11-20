@@ -15,6 +15,7 @@ from modgudr.client.agent.doctor import (
     FAIL,
     INFO,
     OK,
+    SKIP,
     WARN,
     Context,
     Line,
@@ -36,6 +37,18 @@ class Stat:
         values = list(os.stat(path))  # noqa: PTH116
         values[4] = self.uid
         return os.stat_result(values)
+
+
+class Hiding:
+    """An lstat that is refused for chosen paths, the way the agent sandbox refuses a hidden one."""
+
+    def __init__(self, *hidden: Path | str) -> None:
+        self.hidden = {str(path) for path in hidden}
+
+    def __call__(self, path: str) -> os.stat_result:
+        if path in self.hidden:
+            raise PermissionError(1, "Operation not permitted", path)
+        return os.lstat(path)
 
 
 class World:
@@ -328,3 +341,31 @@ def test_a_broker_that_is_down_fails_and_the_rest_still_runs(world: World) -> No
 def test_the_broker_version_is_reported(world: World) -> None:
     lines, _ = collect_lines(world.context(), world.status())
     assert any("modgudr-broker 0.1.0" in t and "v1" in t for t in texts(lines, OK))
+
+
+@pytest.mark.parametrize("written", FILE_CREDENTIALS)
+def test_a_credential_file_the_sandbox_hides_is_skipped(world: World, written: str) -> None:
+    world.install()
+    hidden = world.user / written.removeprefix("~/")
+    out = io.StringIO()
+    code = run_doctor(world.context(lstat=Hiding(hidden)), status_fn=world.status, out=out)
+    assert code == 0
+    text = out.getvalue()
+    assert (
+        f"SKIP credential path {written} cannot be checked from here (Operation not permitted); "
+        "run modgudr doctor in your own terminal"
+    ) in text
+    assert "doctor: 0 failed" in text and ", 1 skipped" in text
+
+
+def test_a_human_sock_the_sandbox_hides_is_skipped_not_missing(world: World) -> None:
+    world.install()
+    lines, _ = collect_lines(world.context(lstat=Hiding(world.facts.human_socket)), world.status())
+    assert levels(lines, "human.sock cannot be checked") == [SKIP]
+    assert not any("human.sock" in t and "does not exist" in t for t in texts(lines, WARN))
+
+
+def test_nothing_skipped_keeps_the_summary_unchanged(world: World) -> None:
+    out = io.StringIO()
+    run_doctor(world.context(), status_fn=world.status, out=out)
+    assert "skipped" not in out.getvalue()

@@ -1,8 +1,9 @@
 """`modgudr doctor` and `modgudr doctor --agent claude` (M22).
 
-`doctor` checks the set-up from outside the sandbox and prints OK, WARN, FAIL and INFO lines; it
-exits 1 when anything fails. The isolation verdict comes from the same predicate the broker and
-`agent-setup` use (`modgudr.client.agent.isolation`).
+`doctor` checks the set-up from outside the sandbox and prints OK, WARN, FAIL, SKIP and INFO lines;
+it exits 1 when anything fails. SKIP marks a path it was not allowed to look at, which is what the
+agent sandbox does to the paths it hides; a SKIP neither passes nor fails. The isolation verdict
+comes from the same predicate the broker and `agent-setup` use (`modgudr.client.agent.isolation`).
 
 `doctor --agent claude` goes further: it starts `claude -p` non-interactively with a fixed prompt
 that runs `probe.py` in the agent's own Bash. The probe writes `probe-result.json` itself, so the
@@ -57,7 +58,11 @@ MDM_PLIST = "/Library/Managed Preferences/com.anthropic.claudecode.plist"
 OK = "OK"
 WARN = "WARN"
 FAIL = "FAIL"
+SKIP = "SKIP"
 INFO = "INFO"
+
+#: Says where a SKIP can be checked.
+SKIP_HINT = "run modgudr doctor in your own terminal"
 
 EXIT_DEVIATION = 1
 
@@ -80,6 +85,10 @@ class Line:
 
 def _stat(path: str) -> StatLike:
     return os.stat(path)  # noqa: PTH116
+
+
+def _lstat(path: str) -> StatLike:
+    return os.lstat(path)
 
 
 def _dict(value: object) -> dict[str, Any] | None:
@@ -131,6 +140,7 @@ class Context:
     mdm_plist: Path = Path(MDM_PLIST)
     fstat: Fstat = os.fstat
     stat: Callable[[str], StatLike] = _stat
+    lstat: Callable[[str], StatLike] = _lstat
     editable_dirs: Callable[[], list[str]] = editable_install_dirs
     writable: Callable[[str], bool] = _writable
     which: Callable[[str], str | None] = shutil.which
@@ -150,11 +160,26 @@ def _facts(status: Mapping[str, Any]) -> Facts:
         raise CannotRun(f"the broker's status answer is incomplete: {exc}") from None
 
 
-def _check_mode(ctx: Context, path: str, *, label: str, directory: bool) -> Line:
+def _lookup(ctx: Context, path: str) -> StatLike | str | None:
+    """The path's lstat, None when it does not exist, or why it could not be looked at."""
     try:
-        st = os.lstat(path)
-    except OSError:
+        return ctx.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        return exc.strerror or type(exc).__name__
+
+
+def _skip(label: str, reason: str) -> Line:
+    return Line(SKIP, f"{label} cannot be checked from here ({reason}); {SKIP_HINT}")
+
+
+def _check_mode(ctx: Context, path: str, *, label: str, directory: bool) -> Line:
+    st = _lookup(ctx, path)
+    if st is None:
         return Line(WARN, f"{label} {path} does not exist")
+    if isinstance(st, str):
+        return _skip(f"{label} {path}", st)
     if stat.S_ISLNK(st.st_mode):
         return Line(FAIL, f"{label} {path} is a symlink")
     if st.st_uid != ctx.uid:
@@ -221,9 +246,14 @@ def _credential_lines(ctx: Context, facts: Facts, settings: Mapping[str, object]
         if absolute is None:
             continue
         is_home = os.path.normpath(absolute) == home
-        if not is_home and not os.path.lexists(absolute):
-            continue
         label = f"MODGUDR_HOME {absolute}" if is_home else f"credential path {written}"
+        if not is_home:
+            found = _lookup(ctx, absolute)
+            if found is None:
+                continue
+            if isinstance(found, str):
+                lines.append(_skip(label, found))
+                continue
         in_sandbox, in_rules = credential_denials(
             settings, written, is_dir, user_home=ctx.user_home
         )
@@ -339,7 +369,9 @@ def _print_lines(lines: Sequence[Line], out: TextIO) -> None:
 def _summary(lines: Sequence[Line]) -> str:
     failed = sum(1 for line in lines if line.level == FAIL)
     warned = sum(1 for line in lines if line.level == WARN)
-    return f"doctor: {failed} failed, {warned} warnings"
+    skipped = sum(1 for line in lines if line.level == SKIP)
+    tail = f", {skipped} skipped" if skipped else ""
+    return f"doctor: {failed} failed, {warned} warnings{tail}"
 
 
 def run_doctor(
