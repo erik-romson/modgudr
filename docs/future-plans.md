@@ -251,12 +251,184 @@ sequenceDiagram
 A few rules keep approval meaningful:
 
 - The developer approves a scope, not a mood. A grant names one session, one target, one
-  environment, an action class, a row limit and a duration. For writes on prod, the developer
+  environment, an action class, a row limit and a lifetime. For writes on prod, the developer
   approves each statement with the SQL in front of them.
 - A request that gets no answer is refused. The broker also limits how often the agent may ask, so
   the agent cannot wear the developer down.
 - A plain "Approve?" push button is not enough. Attackers already use repeated push prompts to wear
   people down. The approval must sign the exact request.
+
+### How the agent asks and the developer answers
+
+The agent has no command for asking. It makes the call it needs. When a rule says `ask`, the broker
+refuses the call with the code `approval_required` and a request id, and keeps the request as
+pending. The agent tells the developer and waits. The developer answers from their own terminal, and
+the agent then makes the same call again.
+
+```mermaid
+sequenceDiagram
+    participant Agent as Coding agent
+    participant Broker as modgudr broker
+    actor Dev as Developer
+    Agent->>Broker: delete from orders where id = :id on ora-test
+    Broker->>Broker: the rule says ask, the request is now pending
+    Broker-->>Agent: approval_required, request r-7
+    Agent->>Dev: "I need your approval for r-7"
+    Dev->>Broker: modgudr approvals
+    Broker-->>Dev: the session, the target, the statement and its values
+    Dev->>Broker: modgudr approve r-7 --for 30m
+    Broker->>Broker: store the grant, write the audit record
+    Agent->>Broker: the same call again
+    Broker-->>Agent: 1 row deleted
+```
+
+The broker does not hold the call open while it waits. Claude Code cuts a Bash command off after
+about two minutes, and a closed connection cancels the call. A pending request that gets no answer
+expires and stays refused.
+
+The developer picks how long the answer lasts:
+
+| Answer | What the grant covers | When it ends |
+| --- | --- | --- |
+| Once | This exact request: the target, the environment, the statement and the bind values | When that one call has run, or after a few minutes unused |
+| Temporary | The session, the target, the environment, the action class and its limits | At the time the developer gave |
+| Session | The same, without a time | When the session's `claude` process exits, or the broker restarts |
+| Deny | Nothing | Once, or "do not ask again in this session" |
+
+The developer always decides with a real call in front of them, even when the grant covers more than
+that call. A pending request shows the session and its directory, the target, the environment, the
+action class, the tables the classifier found, the statement, the bind values and the rule that said
+`ask`.
+
+The commands work only on `human.sock`:
+
+| Command | What it does |
+| --- | --- |
+| `modgudr approvals` | lists the pending requests |
+| `modgudr approve <id> --once`, `--for 30m` or `--session` | grants the request |
+| `modgudr deny <id>`, with `--session` to stop further asking | refuses it |
+| `modgudr grants` | lists the active and the suspended grants, and how often each was used |
+| `modgudr grants drop <id>` | ends one grant |
+
+#### The company file sets the limits
+
+A rule block gets a third verb beside `allow` and `deny`. An `ask` rule names the lifetimes that the
+developer may choose for that action:
+
+```yaml
+environments:
+  prod:
+    ceiling: write
+    sql:
+      ask:
+        write: [once]
+  test:
+    ceiling: destructive
+    sql:
+      allow: [write]
+      ask:
+        delete: [once, temporary, session]
+```
+
+The three settings then mean three different things. The ceiling is the most that a grant can reach.
+`allow` is what a session may do without a grant. `ask` is what it may do with one. In the example,
+prod accepts a write only when the developer approved that exact statement, and test lets the
+developer approve deletes for a whole session.
+
+#### Where a grant sits in the rule engine
+
+The engine checks the plugin invariants, the global guard and the ceiling first. A grant is a new
+layer after those and before the target, the environment and the plugin defaults.
+
+- **A grant never passes the ceiling, the guard or an invariant.** The company file is owned by
+  root, and a developer's approval does not override it.
+- **The broker checks the grant twice.** It decides once with the declared environment, and again
+  with the environment that the secret's pin gives. A grant for `test` therefore never applies to a
+  target whose secret is pinned to `prod`.
+- **The database user still limits the call.** A target that connects as a read-only user cannot
+  write, whatever the grant says. An elevated write needs a target whose user may write and whose
+  `allow` rules stop at reads.
+
+#### Which session a grant belongs to
+
+The broker derives the session from the peer pid of the socket, as `todo.md` describes under "Know
+which Claude Code session is calling". It walks up the caller's parents to the Claude Code process,
+which it recognises by its code signature. That process is the session. Nothing registers it.
+
+- **It does not matter how Claude Code was started.** A session started as plain `claude` can ask
+  for a grant, and so can one started through `modgudr agent run`.
+- **A caller with no Claude Code above it has no session.** That is the developer's own terminal.
+  A call from there that meets an `ask` rule is denied, because there is no session to grant to.
+- **An agent can start a session of its own**, by starting Claude Code and detaching it from its
+  tree. That session starts without grants and has to ask like any other. A pending request
+  therefore shows when and where its session began, so that the developer can spot one they did
+  not start.
+- **A grant reaches everything under the session's `claude` process:** subagents, MCP servers,
+  hooks, agents that the session starts, and the developer's own `!` commands.
+- **A grant ends with the process.** It survives `/clear`, which keeps the process. A session that
+  is resumed in a new process starts without grants.
+
+We accept one limit. A session without a grant can leave code where a session with a grant will run
+it, for example in a test file of a clone that both work in. The code then runs under the elevated
+session and uses its grant, and the broker cannot tell. Three things keep the damage small: one
+clone per session, narrow grants, and approval of the exact statement where it matters. The uv and
+npm caches that all agent sessions share are a second path of the same kind, and a cache per session
+would close it.
+
+#### Grants live in the broker's memory
+
+The broker keeps the grants in memory and never writes them to a file that a later broker reads. A
+broker that restarts has no grants.
+
+**A lock suspends the grants, and an unlock brings them back.** While the store is locked no call
+runs, so a suspended grant cannot be used. Time keeps running: a grant for 30 minutes does not
+pause. At unlock the broker restores only what is still valid, which means the temporary grants
+that have not expired and the session grants whose `claude` process is still alive.
+
+`modgudr unlock` shows the grants before it asks for the credential:
+
+```
+$ modgudr unlock
+These grants become active again:
+  g-12  session s-4f2a (~/projects/shop)   write on ora-test    until the session ends
+  g-15  session s-9c01 (~/projects/shop)   delete on ora-test   18 minutes left
+modgudr unlock: store credential (input is hidden):
+```
+
+The developer then unlocks with the list in front of them. `modgudr unlock --drop-grants` unlocks
+and ends them all.
+
+A session grant can live for days this way, as long as its `claude` process does. The absolute lock
+no longer limits it. What replaces that limit is that the developer sees the grant at every unlock,
+and that the unlock needs the store credential, which the agent does not have.
+
+#### Inspecting the calls
+
+The audit log already keeps the statement of every call, the target, the decision and the session.
+It keeps the names and types of the bind values and never the values. Elevated calls get more:
+
+- **Every call under a grant records the grant's id.** `modgudr audit tail --grant <id>` shows what
+  a grant was used for.
+- **Calls under a grant, and the request that the developer approved, record the bind values.** The
+  broker first replaces the secrets it knows in them, as it does in output, and cuts long values
+  short. Calls without a grant keep today's rule.
+- **The approval record holds the hash of the request.** The hash covers the statement and the
+  values, so the log proves what the developer approved.
+- **The lock and unlock records name the grants.** A `lock` record lists the grants it suspended.
+  An `unlock` record lists the ones it restored and the ones it ended.
+
+Because the grants live only in memory, these records are the only lasting trace of them. The audit
+files now hold values from the databases, which may be personal data. The agent cannot read them,
+because `audit tail` works only on `human.sock`. How long the files are kept matters more than
+before, and the retention setting is not built yet.
+
+#### Before Touch ID
+
+Until an approval is signed, `modgudr approve` is as safe as `human.sock` and no safer. The sandbox
+keeps the agent's Bash commands away from that socket. With the session known, the broker can also
+refuse an approval that comes from inside an agent session's own process tree. Neither stops a
+process that leaves the tree and reaches the socket, so the signature below remains the real
+boundary.
 
 ### Approval on the laptop first, then on the phone
 
@@ -433,7 +605,9 @@ checks only the peer's uid, which is the same for every session. `modgudr agent 
 **Elevated grants require it.** Say the developer approves write access on `ora-test` for 30
 minutes. Without session scopes, every agent on the laptop gets that access, including one the
 developer forgot in another terminal. The approval has to name the session it applies to, or it
-means nothing. So session scopes must exist before grants ship.
+means nothing. So the broker must know which session is calling before grants ship. Grants need
+that identity and not the scopes themselves: a scope takes targets away from a session, and a grant
+adds rights to one.
 
 **Developers run several agents at once.** Worktrees and parallel Claude sessions are normal now.
 Consultants work for several clients on one laptop, and an agent working for client A must never
@@ -490,9 +664,10 @@ Four mechanisms can tie a call to a session. They range from weak to strong:
 1. **A session id in an environment variable.** This is what exists today. The agent can change it,
    so it only labels the audit.
 2. **The process tree.** The broker reads the peer's process id from the socket (`LOCAL_PEERPID` on
-   macOS, `SO_PEERCRED` on Linux). It walks up the parents until it finds a session root that
-   `agent run` registered. A process that escaped its parent has no root, and the broker refuses
-   it. Process ids get reused, so the broker also compares start times.
+   macOS, `SO_PEERCRED` on Linux). It walks up the parents until it finds the Claude Code process,
+   which it recognises by its code signature. A process that escaped its parent has no such
+   process above it, and the broker refuses it. Process ids get reused, so the broker also
+   compares start times.
 3. **One socket per session.** `agent run` creates `run/sessions/<id>.sock` and starts the agent
    with sandbox settings that allow only that socket. The sandbox enforces the scope, and the
    broker only maps the socket to its scope.
@@ -500,6 +675,8 @@ Four mechanisms can tie a call to a session. They range from weak to strong:
    session its own socket naturally.
 
 We build the third mechanism, check the second as a backup, and keep the first for the audit.
+Grants do not wait for the third. They use the second, which needs no change to the sandbox
+settings.
 
 ```mermaid
 flowchart LR
@@ -627,6 +804,15 @@ flowchart TD
 Steps 3 and 5 can run in parallel, because handouts and approvals share only the grant record. The
 exposure report from step 3 decides the order inside step 6.
 
+Inside step 5, grants come before scopes:
+
+1. The session from the peer pid and Claude Code's code signature, recorded in the audit.
+2. The `ask` verb and the grant layer in the rule engine, with grants kept in memory.
+3. Pending requests, and `approvals`, `approve` and `deny` on `human.sock`.
+4. The grant id and the bind values in the audit, the `grants` command, and the list in `unlock`.
+5. Touch ID, so that every approval is signed.
+6. Scopes, with one socket per session.
+
 ## Open questions
 
 1. Who runs the hosted relay, and where does it run?
@@ -643,3 +829,11 @@ exposure report from step 3 decides the order inside step 6.
    delays and dropped notifications, so we measure it before the web app becomes the paid feature.
 8. Should the broker write the agent's own instructions and settings at all, with the plainest
    warning, or refuse those paths and leave them to the developer's editor?
+9. May a grant loosen a constraint? Today the most specific layer wins for each constraint, so a
+   grant layer on top could raise `maxAffectedRows` above what the environment sets.
+10. Do Claude Code's MCP servers and hooks run outside the Bash sandbox? If they do, a tool that
+    runs commands can reach `human.sock`, and an unsigned `approve` is weaker than it looks.
+11. How long are audit files kept once they hold bind values?
+12. Where does a session's scope come from? The scopes above assume that `modgudr agent run` picks
+    the scope and that only a human starts a session. Grants now find the session from Claude
+    Code's signature, however it was started, and an agent can start a session of its own.
