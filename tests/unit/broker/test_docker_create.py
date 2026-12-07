@@ -23,6 +23,7 @@ from tests.support.dockerfx import INSTALL_ID, agent_session
 D = "sha256:" + "d" * 64
 E = "sha256:" + "e" * 64
 GIB = 1024**3
+TESTCONTAINERS = Path(__file__).parents[2] / "data" / "docker" / "testcontainers-create.json"
 
 CEILING = DockerCeiling.model_validate(
     {
@@ -43,6 +44,7 @@ PROFILES = {
         "sealed": {"images": [f"busybox:1@{D}"], "sealed": True},
         "one": {"images": [f"postgres:17@{D}"]},
         "two": {"images": [f"postgres:17@{E}", f"mysql:8@{D}", f"mysql:8@{E}"]},
+        "testcontainers": {"images": [f"postgres:17-alpine@{D}"]},
     }.items()
 }
 CONTEXT = CreateContext(agent_session(Path("/work")), INSTALL_ID, PROFILES, CEILING)
@@ -105,6 +107,15 @@ def test_a_docker_java_body() -> None:
     nulls = {**dict.fromkeys(HOST_CONFIG_KEYS), "Binds": []}
     assert "LxcConf" in nulls
     plan = accepted(Cmd=[], Env=[], Volumes={}, Entrypoint=None, HostConfig=nulls)
+    assert host(plan).keys() == {"NetworkMode", "Memory", "MemorySwap", "NanoCpus"}
+
+
+def test_the_testcontainers_postgresql_body() -> None:
+    """The live test compares this fixture with what Testcontainers really sends."""
+    plan = check(TESTCONTAINERS.read_bytes())
+    assert isinstance(plan, CreatePlan), plan
+    assert plan.body["Cmd"] == ["postgres", "-c", "fsync=off"]
+    assert plan.ports == {"5432/tcp": [{"HostIp": "", "HostPort": ""}]}
     assert host(plan).keys() == {"NetworkMode", "Memory", "MemorySwap", "NanoCpus"}
 
 
@@ -317,7 +328,13 @@ def test_a_host_key_that_must_be_empty(key: str) -> None:
 
 @pytest.mark.parametrize(
     ("key", "value"),
-    [("ArgsEscaped", True), ("OnBuild", ["x"]), ("Shell", ["sh"]), ("MacAddress", "02:0:0:0:0:1")],
+    [
+        ("ArgsEscaped", True),
+        ("OnBuild", ["x"]),
+        ("Shell", ["sh"]),
+        ("MacAddress", "02:0:0:0:0:1"),
+        ("PortSpecs", ["80"]),
+    ],
 )
 def test_a_key_that_must_be_empty(key: str, value: object) -> None:
     assert refused(**{key: value}) == f"modgudr: {key} is not allowed"

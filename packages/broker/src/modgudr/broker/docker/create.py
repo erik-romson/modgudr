@@ -331,6 +331,8 @@ _BODY: Mapping[str, Check] = {
     # Anonymous volumes.
     "Volumes": _empty_objects,
     **dict.fromkeys(("ArgsEscaped", "OnBuild", "Shell", "MacAddress"), empty),
+    # No longer in the daemon's schema, but docker-java still sends it.
+    "PortSpecs": empty,
     "HostConfig": object_of(_HOST_CONFIG),
     # Replaced by the profile network.
     "NetworkingConfig": object_of(

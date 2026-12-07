@@ -22,6 +22,12 @@ import pytest
 VARIABLE = "MODGUDR_TEST_DOCKER"
 API = "/v1.44"
 
+#: The Testcontainers test also needs Maven, and downloads its dependencies.
+needs_testcontainers = pytest.mark.skipif(
+    os.environ.get("MODGUDR_TEST_TESTCONTAINERS") != "1",
+    reason="set MODGUDR_TEST_TESTCONTAINERS=1 to run the Testcontainers test",
+)
+
 
 class _UnixConnection(http.client.HTTPConnection):
     def __init__(self, path: Path) -> None:
@@ -42,18 +48,22 @@ class LiveDocker:
     config: Path
     install_id: str
 
+    def environ(self, host: Path | None = None) -> dict[str, str]:
+        """The environment of a client of `host`, the real daemon when None."""
+        return {
+            "PATH": os.environ["PATH"],
+            "HOME": os.fspath(self.config),
+            "DOCKER_CONFIG": os.fspath(self.config),
+            "DOCKER_HOST": f"unix://{host or self.socket}",
+        }
+
     def docker(
         self, *args: str, host: Path | None = None, stdin: str = "", check: bool = True
     ) -> subprocess.CompletedProcess[str]:
         """Run `docker` against `host`, the real daemon when None."""
         done = subprocess.run(
             ["docker", *args],
-            env={
-                "PATH": os.environ["PATH"],
-                "HOME": os.fspath(self.config),
-                "DOCKER_CONFIG": os.fspath(self.config),
-                "DOCKER_HOST": f"unix://{host or self.socket}",
-            },
+            env=self.environ(host),
             input=stdin,
             capture_output=True,
             text=True,
