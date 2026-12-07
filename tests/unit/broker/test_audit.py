@@ -99,6 +99,20 @@ async def test_trust_is_a_lifecycle_record(audit: AuditWriter, shortdir: Path) -
     assert (record["sha256"], record["previous"]) == (None, "0" * 64)
 
 
+async def test_docker_resource_is_a_lifecycle_record(audit: AuditWriter, shortdir: Path) -> None:
+    assert await audit.event(
+        "docker.resource", "a-1", action="create", kind="network", id="n1", result="ok"
+    )
+    record = read(shortdir / "audit")[0]
+    assert (record["type"], record["auditId"]) == ("docker.resource", "a-1")
+    assert [record[key] for key in ("action", "kind", "id", "result")] == [
+        "create",
+        "network",
+        "n1",
+        "ok",
+    ]
+
+
 async def test_a_docker_request_without_an_answer_is_a_failed_record(
     audit: AuditWriter, shortdir: Path
 ) -> None:

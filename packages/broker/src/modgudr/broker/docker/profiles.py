@@ -80,14 +80,15 @@ def effective_profiles(
     return profiles
 
 
-def _lists(profile: Profile, wanted: ImageRef) -> bool:
+def _listed(profile: Profile, wanted: ImageRef) -> list[ImageRef]:
     """By repository and digest when `wanted` has a digest, else by repository and tag."""
     tag = wanted.tag or _DEFAULT_TAG
-    return any(
-        image.name == wanted.name
-        and (image.digest == wanted.digest if wanted.digest is not None else image.tag == tag)
+    return [
+        image
         for image in profile.images
-    )
+        if image.name == wanted.name
+        and (image.digest == wanted.digest if wanted.digest is not None else image.tag == tag)
+    ]
 
 
 def select_profile(
@@ -101,7 +102,7 @@ def select_profile(
         wanted = parse_image(image_ref)
     except ValueError as exc:
         raise ProfileRefused(str(exc)) from exc
-    matches = [name for name, profile in profiles.items() if _lists(profile, wanted)]
+    matches = [name for name, profile in profiles.items() if _listed(profile, wanted)]
     if label is not None:
         if label not in matches:
             raise ProfileRefused(
@@ -117,3 +118,12 @@ def select_profile(
             f"choose one with the label {PROFILE_LABEL}"
         )
     return matches[0], profiles[matches[0]]
+
+
+def pinned_image(profile: Profile, image_ref: str) -> ImageRef:
+    """The image of the profile that `image_ref` means. Raises ProfileRefused unless the profile
+    gives exactly one digest for it."""
+    listed = _listed(profile, parse_image(image_ref))
+    if len({image.digest for image in listed}) != 1:
+        raise ProfileRefused(f"the profile does not give one digest for the image {image_ref}")
+    return listed[0]

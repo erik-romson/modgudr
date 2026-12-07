@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Generator
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
@@ -24,6 +25,9 @@ Version = tuple[int, int]
 #: The API versions clients may use. The broker's own calls use the oldest.
 MIN_API: Version = (1, 44)
 MAX_API: Version = (1, 57)
+
+#: The largest answer that is read whole.
+MAX_ANSWER = 8 * 1024**2
 
 _VERSION = re.compile(r"(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})")
 
@@ -63,6 +67,14 @@ def shared_version(headers: Headers) -> Version | None:
     return min(MAX_API, version)
 
 
+def _message(content: bytes) -> str:
+    """The text of the daemon's error body."""
+    try:
+        return str(json.loads(content)["message"])
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return "no message"
+
+
 class Upstream:
     """One connection to the daemon. It carries one request."""
 
@@ -87,6 +99,15 @@ class Upstream:
             async for data in iter_body(self._reader, response.framing):
                 yield data
 
+    async def read(self, response: Response) -> bytes:
+        """The whole body."""
+        content = bytearray()
+        async for data in self.body(response):
+            content += data
+            if len(content) > MAX_ANSWER:
+                raise DaemonError(f"the Docker daemon's answer is larger than {MAX_ANSWER} bytes")
+        return bytes(content)
+
 
 class Daemon:
     def __init__(self, socket: Path) -> None:
@@ -109,6 +130,30 @@ class Daemon:
             # It may come back as another version.
             self._shared = None
             raise
+
+    async def call(
+        self,
+        method: str,
+        path: str,
+        query: Iterable[tuple[str, str]] = (),
+        body: object = None,
+        *,
+        status: int = 200,
+    ) -> bytes:
+        """A request of the broker's own, with `body` as JSON. Returns the answer's body. Raises
+        DaemonError, with the daemon's message when it answers anything but `status`."""
+        target = f"/v{format_version(MIN_API)}{path}"
+        if body is None:
+            encoded = encode_request(method, target, query)
+        else:
+            headers = [("Content-Type", "application/json")]
+            encoded = encode_request(method, target, query, headers, json.dumps(body).encode())
+        async with self.connect() as upstream:
+            response = await upstream.request(method, encoded)
+            content = await upstream.read(response)
+        if response.status != status:
+            raise DaemonError(f"the Docker daemon answered {response.status}: {_message(content)}")
+        return content
 
     async def shared_version(self) -> Version:
         """The newest API version a client may use: the daemon's, at most MAX_API. Asked with the

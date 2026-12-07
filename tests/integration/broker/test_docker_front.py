@@ -13,6 +13,7 @@ import pytest
 from modgudr.broker.app import Broker
 from modgudr.broker.audit import AuditUnavailable
 from modgudr.broker.docker import front
+from modgudr.broker.docker.daemon import MAX_ANSWER
 from tests.support.brokerfx import BrokerEnv, read_audit, running, wait_for
 from tests.support.dockerfx import (
     INSTALL_ID,
@@ -490,7 +491,7 @@ async def test_an_unusable_daemon_answer_is_502(
 
 
 @pytest.mark.parametrize(
-    "body", [b"[]", b"{", b" " * (front.MAX_REWRITTEN + 1)], ids=["list", "not-json", "too-large"]
+    "body", [b"[]", b"{", b" " * (MAX_ANSWER + 1)], ids=["list", "not-json", "too-large"]
 )
 async def test_a_version_answer_that_cannot_be_rewritten_is_502(
     daemon: FakeDaemon, client: Client, body: bytes

@@ -18,6 +18,7 @@ from typing import cast
 
 from ..audit import AuditUnavailable, AuditWriter, new_audit_id
 from ..server import Channel, SupportsGetsockopt
+from .create import CreateContext, check_create, check_query
 from .daemon import (
     MIN_API,
     Daemon,
@@ -44,6 +45,8 @@ from .http import (
 from .identity import AgentSession, SessionSource
 from .model import DockerPolicy, Profile
 from .profiles import ProfileRefused, effective_profiles
+from .refusal import Refusal
+from .resources import Resources, Slot
 from .trust import TrustStore
 
 log = logging.getLogger("modgudr.broker")
@@ -52,8 +55,6 @@ log = logging.getLogger("modgudr.broker")
 IDLE = 30.0
 #: How long a client may go on sending after it was refused.
 LINGER = 2.0
-#: The largest answer the proxy rewrites.
-MAX_REWRITTEN = 8 * 1024**2
 
 NO_SESSION = (
     "no Claude Code session was found for this connection; see `modgudr doctor --agent claude`"
@@ -61,7 +62,16 @@ NO_SESSION = (
 
 #: The paths that also work without an API version.
 UNVERSIONED = frozenset({"/_ping", "/version"})
-ROUTES = frozenset({("GET", "/_ping"), ("HEAD", "/_ping"), ("GET", "/version"), ("GET", "/info")})
+CREATE = "/containers/create"
+ROUTES = frozenset(
+    {
+        ("GET", "/_ping"),
+        ("HEAD", "/_ping"),
+        ("GET", "/version"),
+        ("GET", "/info"),
+        ("POST", CREATE),
+    }
+)
 
 #: What the proxy passes on from a client's request.
 _REQUEST_HEADERS = ("Content-Type", "User-Agent")
@@ -77,15 +87,6 @@ _CONNECTION_HEADERS = frozenset(
         "upgrade",
     }
 )
-
-
-class Refusal(Exception):
-    """A request the proxy answers itself. The message is for the client."""
-
-    def __init__(self, status: int, rule: str, message: str) -> None:
-        super().__init__(message)
-        self.status = status
-        self.rule = rule
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,12 @@ class DockerFront:
         self._sessions = sessions
         self.install_id = install_id
         self._daemon = Daemon(policy.daemon)
+        self._resources = Resources(
+            daemon=self._daemon,
+            audit=audit,
+            install_id=install_id,
+            max_containers=policy.ceiling.maxContainers,
+        )
         self._tasks: set[asyncio.Task[None]] = set()
 
     def close(self) -> set[asyncio.Task[None]]:
@@ -187,6 +194,7 @@ class DockerFront:
         body: bytes | None = None
         #: Whether nothing of this request is left to read.
         complete = False
+        slot: Slot | None = None
         try:
             async with asyncio.timeout(IDLE):
                 request = await read_request(conn.reader)
@@ -199,7 +207,7 @@ class DockerFront:
             if not request.expects_continue:
                 body = await _read_request_body(conn, request)
                 complete = True
-            await self._profiles(session)
+            profiles = await self._profiles(session)
             await self._check_version(api, path)
             if (request.method, path) not in ROUTES:
                 message = f"{request.method} {path} is not allowed through docker.sock"
@@ -208,6 +216,8 @@ class DockerFront:
                 conn.writer.write(encode_response_head(100, reason_phrase(100), ()))
                 body = await _read_request_body(conn, request)
                 complete = True
+            if path == CREATE:
+                slot = await self._check_create(session, profiles, request, body)
             await self._audit.decision(audit_id, **fields)
         except AuditUnavailable:
             refusal = Refusal(503, "audit", "modgudr: the audit log cannot be written")
@@ -219,7 +229,10 @@ class DockerFront:
         except Refusal as exc:
             refusal = exc
         else:
-            return await self._forward(conn, request, api, path, body, audit_id)
+            return await self._forward(conn, request, api, path, body, audit_id, slot)
+        finally:
+            if slot is not None:
+                slot.release()
         if refusal.status != 503:
             refusal = await self._record(refusal, audit_id, fields)
         keep = complete and request is not None and request.keep_alive
@@ -275,6 +288,22 @@ class DockerFront:
                 f"{format_version(newest)}",
             )
 
+    async def _check_create(
+        self,
+        session: AgentSession,
+        profiles: Mapping[str, Profile],
+        request: Request,
+        body: bytes | None,
+    ) -> Slot:
+        refusal = check_query(request.query)
+        if refusal is not None:
+            raise refusal
+        context = CreateContext(session, self.install_id, profiles, self._policy.ceiling)
+        plan = check_create(body or b"", context)
+        if isinstance(plan, Refusal):
+            raise plan
+        return await self._resources.reserve(session, plan)
+
     async def _record(
         self, refusal: Refusal, audit_id: str, fields: Mapping[str, object]
     ) -> Refusal:
@@ -306,6 +335,7 @@ class DockerFront:
         path: str,
         body: bytes | None,
         audit_id: str,
+        slot: Slot | None,
     ) -> bool:
         """Forward an audited request. False when the connection has to close."""
         started = time.monotonic()
@@ -317,12 +347,21 @@ class DockerFront:
             for name in _REQUEST_HEADERS
             for value in header_values(request.headers, name.lower())[:1]
         ]
+        if slot is not None:
+            headers = [(name, value) for name, value in headers if name != "Content-Type"]
+            headers.append(("Content-Type", "application/json"))
+            body = json.dumps(slot.plan.body).encode("ascii")
         encoded = encode_request(request.method, prefix + path, request.query, headers, body)
         try:
+            if slot is not None:
+                await self._resources.ensure_network(slot, audit_id)
             async with self._daemon.connect() as upstream:
                 response = await upstream.request(request.method, encoded)
-                return await _relay(conn, request, path, upstream, response, answer)
+                return await _relay(conn, request, path, upstream, response, answer, slot)
         except DaemonError as exc:
+            if slot is not None:
+                # Before the answer, so that the client can try again at once.
+                slot.release()
             record["error"] = str(exc)
             if answer.status is not None:
                 # Part of the answer is out: only closing tells the client that the rest is not.
@@ -358,6 +397,7 @@ async def _relay(
     upstream: Upstream,
     response: Response,
     answer: _Answer,
+    slot: Slot | None,
 ) -> bool:
     """Pass the daemon's answer on, with the API version both sides speak. False when the
     connection has to close."""
@@ -373,7 +413,11 @@ async def _relay(
     content: bytes | None = None
     chunked = False
     if newest is not None and response.status == 200 and path == "/version":
-        content = _pin_version(await _read_answer(upstream, response), newest)
+        content = _pin_version(await upstream.read(response), newest)
+    elif slot is not None:
+        content = await upstream.read(response)
+        slot.answered(response.status, content)
+    if content is not None:
         headers = [(k, v) for k, v in headers if k.lower() != "content-length"]
         headers.append(("Content-Length", str(len(content))))
     elif response.framing == "chunked" and request.http11:
@@ -399,15 +443,6 @@ async def _relay(
         writer.write(encode_chunk(b""))
     await writer.drain()
     return keep
-
-
-async def _read_answer(upstream: Upstream, response: Response) -> bytes:
-    content = bytearray()
-    async for data in upstream.body(response):
-        content += data
-        if len(content) > MAX_REWRITTEN:
-            raise DaemonError(f"the Docker daemon's answer is larger than {MAX_REWRITTEN} bytes")
-    return bytes(content)
 
 
 def _pin_version(content: bytes, newest: Version) -> bytes:

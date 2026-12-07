@@ -31,6 +31,12 @@ def test_the_text_of_a_reference_is_normalised() -> None:
     assert str(parse_image(f"postgres:17@{DIGEST}")) == f"docker.io/library/postgres:17@{DIGEST}"
 
 
+def test_the_pinned_text_has_the_digest_and_no_tag() -> None:
+    assert parse_image(f"postgres:17@{DIGEST}").pinned == f"docker.io/library/postgres@{DIGEST}"
+    with pytest.raises(ValueError, match="has no digest"):
+        _ = parse_image("postgres:17").pinned
+
+
 @pytest.mark.parametrize(
     "text",
     [

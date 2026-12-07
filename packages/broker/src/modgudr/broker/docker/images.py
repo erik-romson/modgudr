@@ -38,6 +38,13 @@ class ImageRef:
     def name(self) -> str:
         return f"{self.registry}/{self.path}"
 
+    @property
+    def pinned(self) -> str:
+        """`<repository>@<digest>`, which names one image whatever the tag points to."""
+        if self.digest is None:
+            raise ValueError(f"{self} has no digest")
+        return f"{self.name}@{self.digest}"
+
     def __str__(self) -> str:
         tag = "" if self.tag is None else f":{self.tag}"
         digest = "" if self.digest is None else f"@{self.digest}"

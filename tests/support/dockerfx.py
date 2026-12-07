@@ -14,6 +14,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mappin
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs
 
 from modgudr.broker.docker.identity import AgentSession
 from modgudr.broker.server import SupportsGetsockopt
@@ -131,15 +133,16 @@ class FakeDaemon:
         chunks: Iterable[bytes] | None = None,
     ) -> None:
         """Answer with `body` (bytes, or anything else as JSON), or with `chunks`."""
-        self.on(method, path, self._reply(body, status, headers or {}, chunks))
+        self.on(method, path, self.answer(body, status, headers or {}, chunks))
 
-    def _reply(
+    def answer(
         self,
         body: object,
         status: int = 200,
         headers: Mapping[str, str] | None = None,
         chunks: Iterable[bytes] | None = None,
     ) -> Handler:
+        """A handler that answers like `reply`."""
         content = body if isinstance(body, bytes) else json.dumps(body).encode()
 
         async def handler(
@@ -167,14 +170,14 @@ class FakeDaemon:
 
     def _default(self, path: str) -> Handler:
         if path == "/_ping":
-            return self._reply(b"OK")
+            return self.answer(b"OK")
         if path == "/version":
             api = {"ApiVersion": self.api_version, "MinAPIVersion": "1.40"}
             engine = {"Name": "Engine", "Version": "29.10.1", "Details": dict(api)}
-            return self._reply({"Version": "29.10.1", "Components": [engine], **api})
+            return self.answer({"Version": "29.10.1", "Components": [engine], **api})
         if path == "/info":
-            return self._reply({"OSType": "linux", "ServerVersion": "29.10.1"})
-        return self._reply({"message": "page not found"}, 404)
+            return self.answer({"OSType": "linux", "ServerVersion": "29.10.1"})
+        return self.answer({"message": "page not found"}, 404)
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.connects += 1
@@ -201,6 +204,62 @@ class FakeDaemon:
         finally:
             server.close()
             self.path.unlink(missing_ok=True)
+
+
+@dataclass
+class FakeEngine:
+    """Networks and containers behind a `FakeDaemon`: list by label, and create."""
+
+    daemon: FakeDaemon
+    networks: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    containers: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    #: The error the daemon answers a create with, by path: the status and the message.
+    errors: dict[str, tuple[int, str]] = field(default_factory=dict[str, tuple[int, str]])
+
+    def __post_init__(self) -> None:
+        self.daemon.on("GET", "/networks", self._list(self.networks))
+        self.daemon.on("GET", "/containers/json", self._list(self.containers))
+        self.daemon.on("POST", "/networks/create", self._create("/networks/create", self.networks))
+        self.daemon.on(
+            "POST", "/containers/create", self._create("/containers/create", self.containers)
+        )
+
+    def sent(self, path: str) -> list[dict[str, Any]]:
+        """The bodies of the `POST` requests for `path`, in order."""
+        return [
+            json.loads(request.body)
+            for request in self.daemon.requests
+            if request.first.startswith("POST ")
+            and request.first.split(" ")[1].partition("?")[0].endswith(path)
+        ]
+
+    def _list(self, items: list[dict[str, Any]]) -> Handler:
+        async def handler(
+            request: Message, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            query = parse_qs(request.first.split(" ")[1].partition("?")[2])
+            wanted = {
+                tuple(label.split("=", 1)) for label in json.loads(query["filters"][0])["label"]
+            }
+            found = [item for item in items if wanted <= set(item["Labels"].items())]
+            await self.daemon.answer(found)(request, reader, writer)
+
+        return handler
+
+    def _create(self, path: str, items: list[dict[str, Any]]) -> Handler:
+        async def handler(
+            request: Message, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            if path in self.errors:
+                status, message = self.errors[path]
+                await self.daemon.answer({"message": message}, status)(request, reader, writer)
+                return
+            created = {**json.loads(request.body), "Id": f"{len(items) + 1:064x}"}
+            items.append(created)
+            answer = {"Id": created["Id"], "Warnings": []}
+            await self.daemon.answer(answer, 201)(request, reader, writer)
+
+        return handler
 
 
 # --- sessions ------------------------------------------------------------------------------------

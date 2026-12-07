@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from tests.support.brokerfx import COMPANY, BrokerEnv, make_env, write_file
@@ -34,20 +34,31 @@ profiles:
 """
 
 
+#: The scope's profiles unless a test gives others.
+SHARED: Mapping[str, object] = {"shared": {"images": [IMAGE]}}
+
+
 def make_docker_env(
-    root: Path, *, scoped: Sequence[Path] = (), daemon: str = "~/docker.sock", **overrides: object
+    root: Path,
+    *,
+    scoped: Sequence[Path] = (),
+    daemon: str = "~/docker.sock",
+    profiles: Mapping[str, object] = SHARED,
+    max_containers: int = 6,
+    **overrides: object,
 ) -> BrokerEnv:
-    """`make_env` with docker enabled; the `scoped` directories get the profile `shared`.
+    """`make_env` with docker enabled; the `scoped` directories get `profiles`.
 
     The platform is `darwin` wherever the tests run: elsewhere the broker refuses to start.
     """
-    env = make_env(root, company=DOCKER_COMPANY, **{"platform": "darwin", **overrides})
+    company = DOCKER_COMPANY.replace("maxContainers: 6", f"maxContainers: {max_containers}")
+    env = make_env(root, company=company, **{"platform": "darwin", **overrides})
     user = f"docker:\n  daemon: {json.dumps(daemon)}\n"
     if scoped:
         paths = json.dumps([str(path) for path in scoped])
         user += (
             f"scopes:\n  shop:\n    paths: {paths}\n"
-            f"    docker:\n      profiles:\n        shared:\n          images: [{IMAGE}]\n"
+            f"    docker:\n      profiles: {json.dumps(profiles)}\n"
         )
     write_file(env.policy_dir / "55-docker.yaml", user)
     return env
