@@ -305,7 +305,10 @@ async def test_a_probe_connection_writes_nothing(env: BrokerEnv, broker: Broker)
 # --- channels and peers ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("op", ["unlock", "lock", "audit-tail", "login-info"])
+@pytest.mark.parametrize(
+    "op",
+    ["unlock", "lock", "audit-tail", "login-info", "trust-show", "trust-approve", "trust-revoke"],
+)
 async def test_admin_ops_are_refused_on_agent_sock(env: BrokerEnv, broker: Broker, op: str) -> None:
     err = error(await call(env.agent_socket, op))
     assert err["code"] == "bad_request"

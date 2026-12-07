@@ -10,7 +10,8 @@ the effective environment (phase 2), the decision record, execution, then the tr
 and the completion record.
 
 The admin ops `unlock` and `lock` drive the store session (M7); `audit-tail` streams the audit
-log (M9); `login-info` tells `modgudr login` where a target's custody login lives (M18).
+log (M9); `login-info` tells `modgudr login` where a target's custody login lives (M18);
+`trust-show`, `trust-approve` and `trust-revoke` serve `modgudr trust`.
 """
 
 from __future__ import annotations
@@ -19,9 +20,12 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from modgudr.client.protocol import SUPPORTED_VERSIONS
@@ -39,6 +43,10 @@ from ..spi import (
 )
 from .audit import AuditUnavailable, new_audit_id
 from .audit_tail import DEFAULT_N, MAX_N, AuditReadError, TailFilter, read_tail
+from .docker.admin import TrustRefused, approve_project, revoke_project, show_project
+from .docker.model import DockerPolicy
+from .docker.project import ProjectFileError, project_file_path
+from .docker.trust import TrustStoreError
 from .engine.explain import explain
 from .limits import Limits, MaxRowsRefused
 from .pins import PinError
@@ -46,7 +54,7 @@ from .policy.lint import lint_policy
 from .policy.resolve import Resolved, ResolveError, resolve_target
 from .scrub import CallScrubber
 from .secrets import CallScope, SessionLocked, call_scope
-from .server import Channel
+from .server import Channel, StartError
 from .session import LockReason
 from .sink import LimitedSink, LimitReached
 
@@ -60,7 +68,15 @@ PROTOCOL_VERSIONS: tuple[int, ...] = tuple(SUPPORTED_VERSIONS)
 #: Broker ops on both channels: not audited, they work while locked.
 META_OPS = ("status", "targets", "describe", "explain", "actions", "policy-show", "policy-lint")
 #: Admin ops: `human.sock` only. On `agent.sock` they are refused and audited (M6 step 1).
-ADMIN_OPS = ("unlock", "lock", "audit-tail", "login-info")
+ADMIN_OPS = (
+    "unlock",
+    "lock",
+    "audit-tail",
+    "login-info",
+    "trust-show",
+    "trust-approve",
+    "trust-revoke",
+)
 
 #: `throttled` carries this `retryAfter` (seconds).
 RETRY_AFTER = 1.0
@@ -491,6 +507,9 @@ class Dispatcher:
             "unlock": self._unlock,
             "lock": self._lock,
             "login-info": self._login_info,
+            "trust-show": self._trust_show,
+            "trust-approve": self._trust_approve,
+            "trust-revoke": self._trust_revoke,
         }
 
     async def serve(self, conn: Connection) -> None:
@@ -769,6 +788,95 @@ class Dispatcher:
         name = cast("str", self._str_arg(request, "target", required=True))
         _, target = self._resolve(name, request.env)
         return self.b.login_info(target), None
+
+    async def _trust_show(
+        self, request: Request, audit_id: str, fields: Mapping[str, object]
+    ) -> tuple[dict[str, object], str | None]:
+        """A project file against its approval; a record is written only when it is refused."""
+        self._meta_args(request, ("project",))
+        start_dir = self._project_arg(request)
+        show = partial(
+            show_project, start_dir, self._docker(), self.b.trust, self.b.facts.deny_hosts
+        )
+        return await self._trusting(show), None
+
+    async def _trust_approve(
+        self, request: Request, audit_id: str, fields: Mapping[str, object]
+    ) -> tuple[dict[str, object], str | None]:
+        self._meta_args(request, ("project", "sha256"))
+        start_dir = self._project_arg(request)
+        sha256 = cast("str", self._str_arg(request, "sha256", required=True))
+        approve = partial(
+            approve_project,
+            start_dir,
+            sha256,
+            self._docker(),
+            self.b.trust,
+            self.b.facts.deny_hosts,
+        )
+        project, previous = await self._trusting(approve)
+        await self.b.audit.event(
+            "trust",
+            audit_id,
+            **fields,
+            action="approve",
+            path=str(project.path),
+            sha256=project.sha256,
+            previous=None if previous is None else previous.sha256,
+        )
+        return {"path": str(project.path), "sha256": project.sha256}, audit_id
+
+    async def _trust_revoke(
+        self, request: Request, audit_id: str, fields: Mapping[str, object]
+    ) -> tuple[dict[str, object], str | None]:
+        self._meta_args(request, ("project",))
+        start_dir = self._project_arg(request)
+        previous = await self._trusting(partial(revoke_project, start_dir, self.b.trust))
+        path = str(project_file_path(start_dir))
+        await self.b.audit.event(
+            "trust",
+            audit_id,
+            **fields,
+            action="revoke",
+            path=path,
+            sha256=None,
+            previous=previous.sha256,
+        )
+        return {"path": path, "previous": previous.sha256}, audit_id
+
+    def _project_arg(self, request: Request) -> Path:
+        """The `project` directory as a real path."""
+        project = cast("str", self._str_arg(request, "project", required=True))
+        if not Path(project).is_absolute() or "\0" in project:
+            raise BadRequest(f"op {request.op}: argument 'project' must be an absolute path")
+        return Path(os.path.realpath(project))
+
+    def _docker(self) -> DockerPolicy:
+        docker = self.b.policy.docker
+        if docker is None:
+            raise Refused(
+                "bad_request",
+                "the policy does not enable docker, so there is no project file to approve",
+                record="bad_request",
+            )
+        return docker
+
+    async def _trusting[T](self, work: Callable[[], T]) -> T:
+        """Run a trust operation off the event loop (it locks and syncs files)."""
+        try:
+            return await asyncio.to_thread(work)
+        except TrustRefused as exc:
+            if exc.code == "denied":
+                raise Refused(
+                    "denied", exc.message, record="denied", layer="docker", rule=exc.rule
+                ) from None
+            raise Refused(exc.code, exc.message, record="bad_request") from None
+        except ProjectFileError as exc:
+            raise Refused("bad_request", str(exc), record="bad_request") from None
+        except (TrustStoreError, StartError, OSError) as exc:
+            raise Refused(
+                "internal", str(exc), record="denied", layer="docker", rule="trust-store"
+            ) from None
 
     async def _broker_op(self, conn: Connection, request: Request, audit_id: str) -> None:
         handler = self._meta.get(request.op)

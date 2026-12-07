@@ -15,6 +15,7 @@ import pytest
 
 from tests.support.brokerfx import BrokerEnv, read_audit
 from tests.support.brokerthread import BrokerThread, cli_command, cli_environ, run_cli
+from tests.support.dockerpolicyfx import PROJECT, make_docker_env, make_project, write_project
 from tests.support.shortdir import make_shortdir
 
 # --- helpers -----------------------------------------------------------------------------------
@@ -411,7 +412,13 @@ def test_admin_commands_without_human_sock_say_agent_session(served: BrokerThrea
     other = make_shortdir()
     try:
         environ = cli_environ(served.env, MODGUDR_HOME=other)
-        for args in (("unlock",), ("lock",), ("audit", "tail"), ("login", "azure", "echo-test")):
+        for args in (
+            ("unlock",),
+            ("lock",),
+            ("audit", "tail"),
+            ("login", "azure", "echo-test"),
+            ("trust",),
+        ):
             done = run_cli(environ, *args)
             assert done.returncode == 6, args
             assert "admin commands are not available from an agent session" in done.stderr
@@ -505,6 +512,36 @@ def test_audit_tail_bad_n_is_exit_64(served: BrokerThread) -> None:
     assert cli(served.env, "audit", "tail", "-n", "1001").returncode == 64
     assert cli(served.env, "audit", "tail", "-n", "x").returncode == 64
     assert cli(served.env, "audit", "nosuch").returncode == 64
+
+
+# --- trust -------------------------------------------------------------------------------------
+
+
+def test_trust_shows_approves_and_revokes(shortdir: Path) -> None:
+    env = make_docker_env(shortdir)
+    project = make_project(shortdir)
+    directory = os.path.realpath(project)
+    sha256 = write_project(project, PROJECT)
+    with BrokerThread(env):
+        shown = cli(env, "trust", str(project))
+        assert shown.returncode == 0, shown.stderr
+        assert "status: new" in shown.stdout and "profiles: db" in shown.stdout
+        assert f"modgudr trust {directory} --approve {sha256}\n" in shown.stdout
+
+        approved = cli(env, "trust", str(project), "--approve", sha256)
+        assert approved.returncode == 0, approved.stderr
+        assert "status: approved" in cli(env, "trust", str(project), "--show").stdout
+
+        (project / ".modgudr" / "docker.yaml").unlink()
+        removed = cli(env, "trust", str(project))
+        assert "status: removed" in removed.stdout
+        assert f"modgudr trust {directory} --revoke\n" in removed.stdout
+        revoked = cli(env, "trust", str(project), "--revoke")
+        assert revoked.returncode == 0, revoked.stderr
+
+        missing = cli(env, "trust", str(project))
+        assert missing.returncode != 0
+        assert f"no .modgudr/docker.yaml in {directory}" in missing.stderr
 
 
 # --- interruption ------------------------------------------------------------------------------

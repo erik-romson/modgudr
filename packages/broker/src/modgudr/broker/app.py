@@ -65,6 +65,7 @@ from ..spi import (
 from .agent_session import AgentSessions, System, native_system
 from .audit import AuditUnavailable, AuditWriter, new_audit_id
 from .docker.model import check_profile
+from .docker.trust import TrustStore
 from .engine.decide import Scope, decide, scope_for
 from .harden import NOT_APPLIED, Hardening
 from .limits import Limits, Slots, defaults_limits, effective_limits
@@ -367,6 +368,7 @@ class Broker:
         )
         self._store: SecretStore | None = None
         self._secrets: SecretService | None = None
+        self._trust: TrustStore | None = None
         #: The credential providers the targets name, created at start (M18).
         self.providers: dict[str, CredentialProvider] = {}
         self._unlocking = asyncio.Lock()
@@ -396,6 +398,12 @@ class Broker:
         if self._secrets is None:
             raise RuntimeError("the broker has not started")
         return self._secrets
+
+    @property
+    def trust(self) -> TrustStore:
+        if self._trust is None:
+            raise RuntimeError("the broker has not started")
+        return self._trust
 
     @property
     def facts(self) -> Facts:
@@ -434,6 +442,7 @@ class Broker:
         check_socket_path(agent)
         check_socket_path(human)
         self._store = self._make_store(home)
+        self._trust = TrustStore(home, uid=self.uid, warn=self._warn)
         self.providers = self._make_providers(home)
         self._secrets = SecretService(
             self._store,

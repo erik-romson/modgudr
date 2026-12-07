@@ -9,7 +9,7 @@ against it, and the broker's tests pin it.
 | Socket | Path | Operations |
 | --- | --- | --- |
 | `agent.sock` | macOS `~/Library/Caches/modgudr/run/agent.sock`; Linux `$XDG_RUNTIME_DIR/modgudr/agent.sock`, else `/tmp/modgudr-<uid>/agent.sock`. Override: `MODGUDR_SOCKET` | target operations and the metadata operations |
-| `human.sock` | `$MODGUDR_HOME/run/human.sock` (`MODGUDR_HOME` defaults to `~/.modgudr`) | everything on `agent.sock`, plus `unlock`, `lock`, `audit-tail`, `login-info` |
+| `human.sock` | `$MODGUDR_HOME/run/human.sock` (`MODGUDR_HOME` defaults to `~/.modgudr`) | everything on `agent.sock`, plus `unlock`, `lock`, `audit-tail`, `login-info`, `trust-show`, `trust-approve`, `trust-revoke` |
 
 An admin operation sent to `agent.sock` is refused with `unavailable` and audited. A socket path
 longer than 103 bytes is an error.
@@ -36,7 +36,7 @@ A single JSON object on one line, UTF-8, ending in `\n`:
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `v` | integer | the protocol version, `1` |
-| `op` | string | the operation: `query`, `write`, `tables`, `describe`, `count`, `sample`, `plan`, `kubectl`, `status`, `targets`, `explain`, `actions`, `policy-show`, `policy-lint`, `unlock`, `lock`, `audit-tail`, `login-info`, … |
+| `op` | string | the operation: `query`, `write`, `tables`, `describe`, `count`, `sample`, `plan`, `kubectl`, `status`, `targets`, `explain`, `actions`, `policy-show`, `policy-lint`, `unlock`, `lock`, `audit-tail`, `login-info`, `trust-show`, `trust-approve`, `trust-revoke`, … |
 | `target` | string, optional | a target name, or `system@env` |
 | `env` | string, optional | the client's `MODGUDR_ENV` |
 | `args` | object | operation-specific arguments |

@@ -65,6 +65,16 @@ class TrustStore:
         """The approval of `start_dir`'s project file. Raises TrustStoreError."""
         return self._read().get(str(start_dir))
 
+    def copy(self, sha256: str) -> bytes:
+        """The approved file with this SHA-256. Raises TrustStoreError."""
+        path = self.directory / f"{sha256}.yaml"
+        content = self._bytes(path)
+        if content is None:
+            raise TrustStoreError(path, "it is missing")
+        if hashlib.sha256(content).hexdigest() != sha256:
+            raise TrustStoreError(path, "its content does not match its name")
+        return content
+
     def approve(self, start_dir: Path, content: bytes) -> Approval | None:
         """Approve `content` as `start_dir`'s project file. Returns the approval it replaces."""
         sha256 = hashlib.sha256(content).hexdigest()
@@ -86,26 +96,32 @@ class TrustStore:
                 self._write(approved)
         return previous
 
-    def _read(self) -> dict[str, Approval]:
+    def _bytes(self, path: Path) -> bytes | None:
+        """A file of the store, or None when there is none. Raises TrustStoreError."""
         try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except FileNotFoundError:
-            return {}
+            return None
         except OSError as exc:
-            raise TrustStoreError(self.path, str(exc.strerror)) from exc
+            raise TrustStoreError(path, str(exc.strerror)) from exc
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                raise TrustStoreError(self.path, "it is not a regular file")
+                raise TrustStoreError(path, "it is not a regular file")
             if st.st_mode & 0o022:
                 mode = f"mode {stat.S_IMODE(st.st_mode):04o} is group- or world-writable"
-                raise TrustStoreError(self.path, mode)
+                raise TrustStoreError(path, mode)
             with os.fdopen(fd, "rb", closefd=False) as handle:
-                raw = handle.read()
+                return handle.read()
         except OSError as exc:
-            raise TrustStoreError(self.path, str(exc.strerror)) from exc
+            raise TrustStoreError(path, str(exc.strerror)) from exc
         finally:
             os.close(fd)
+
+    def _read(self) -> dict[str, Approval]:
+        raw = self._bytes(self.path)
+        if raw is None:
+            return {}
         try:
             data: object = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError) as exc:

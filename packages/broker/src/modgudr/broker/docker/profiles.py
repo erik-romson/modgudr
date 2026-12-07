@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .images import ImageRef, parse_image
 from .model import DockerCeiling, DockerPolicy, Profile, check_profile
-from .project import ProjectFileError, project_file_path, read_project_file
+from .project import ProjectFile, ProjectFileError, project_file_path, read_project_file
 from .trust import TrustStore, TrustStoreError
 
 #: The client label that chooses between two profiles listing one image.
@@ -19,6 +19,26 @@ _DEFAULT_TAG = "latest"
 
 class ProfileRefused(Exception):
     """No profile applies. The message says why, for the client."""
+
+
+def scope_profiles(start_dir: Path, policy: DockerPolicy) -> dict[str, Profile]:
+    """The profiles of the scopes that list `start_dir`."""
+    profiles: dict[str, Profile] = {}
+    for scope in policy.scopes.values():
+        if str(start_dir) in scope.paths:
+            profiles.update(scope.docker.profiles)
+    return profiles
+
+
+def project_problems(
+    project: ProjectFile, ceiling: DockerCeiling, target_hosts: Collection[str] | None
+) -> list[str]:
+    """What in the project file's profiles exceeds the ceiling."""
+    return [
+        f"profile {name!r}: {problem}"
+        for name, profile in project.profiles.items()
+        for problem in check_profile(profile, ceiling, target_hosts)
+    ]
 
 
 def effective_profiles(
@@ -46,16 +66,9 @@ def effective_profiles(
     elif approval is None or approval.sha256 != project.sha256:
         raise ProfileRefused(f"the project file `{path}` is not approved; {ask}")
 
-    profiles: dict[str, Profile] = {}
-    for scope in policy.scopes.values():
-        if str(session_start_dir) in scope.paths:
-            profiles.update(scope.docker.profiles)
+    profiles = scope_profiles(session_start_dir, policy)
     if project is not None:
-        problems = [
-            f"profile {name!r}: {problem}"
-            for name, profile in project.profiles.items()
-            for problem in check_profile(profile, ceiling, target_hosts)
-        ]
+        problems = project_problems(project, ceiling, target_hosts)
         if problems:
             raise ProfileRefused(f"the project file `{path}` is refused: {'; '.join(problems)}")
         profiles.update(project.profiles)

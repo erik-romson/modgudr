@@ -1,0 +1,62 @@
+"""A broker environment whose policy enables docker, and project directories with a project file.
+
+No daemon is needed: nothing here contacts one.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Sequence
+from pathlib import Path
+
+from tests.support.brokerfx import COMPANY, BrokerEnv, make_env, write_file
+
+_DIGEST = "0" * 64
+IMAGE = f"docker.io/library/alpine:3.22@sha256:{_DIGEST}"
+
+DOCKER_COMPANY = (
+    COMPANY
+    + f"""\
+docker:
+  registries: [docker.io]
+  maxContainers: 6
+  memory: 4GiB
+  cpus: 2
+  forwarderImage: docker.io/library/python:3.13-alpine@sha256:{_DIGEST}
+"""
+)
+
+PROJECT = f"""\
+profiles:
+  db:
+    images: [{IMAGE}]
+"""
+
+
+def make_docker_env(root: Path, *, scoped: Sequence[Path] = ()) -> BrokerEnv:
+    """`make_env` with docker enabled; the `scoped` directories get the profile `shared`."""
+    env = make_env(root, company=DOCKER_COMPANY)
+    user = "docker:\n  daemon: ~/docker.sock\n"
+    if scoped:
+        paths = json.dumps([str(path) for path in scoped])
+        user += (
+            f"scopes:\n  shop:\n    paths: {paths}\n"
+            f"    docker:\n      profiles:\n        shared:\n          images: [{IMAGE}]\n"
+        )
+    write_file(env.policy_dir / "55-docker.yaml", user)
+    return env
+
+
+def make_project(root: Path) -> Path:
+    project = root / "project"
+    project.mkdir()
+    return project
+
+
+def write_project(project: Path, text: str) -> str:
+    """Write the project file and return its SHA-256."""
+    path = project / ".modgudr" / "docker.yaml"
+    write_file(path, text)
+    path.parent.chmod(0o755)
+    return hashlib.sha256(text.encode()).hexdigest()

@@ -13,6 +13,7 @@ asks the broker for the target's operations (`describe`) and parses the argument
     modgudr actions <type> | policy show <target> | policy lint | status [--quiet|--json]
     modgudr unlock | lock | audit tail [...]        (human.sock only)
     modgudr login azure <target> [--device-code]   (human.sock only)
+    modgudr trust [DIR] [--show | --approve SHA256 | --revoke]   (human.sock only)
 
 Messages of `modgudr` itself go to stderr. Exit codes are M5's.
 """
@@ -21,6 +22,7 @@ import argparse
 import importlib.resources
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -98,6 +100,8 @@ commands:
   audit tail [options]              recent audit records (your own terminal only)
   login azure <target> [--device-code]
                                     the Azure CLI login of a custody target (your own terminal)
+  trust [DIR] [--show | --approve SHA256 | --revoke]
+                                    approve a project's Docker file (your own terminal only)
   agent-setup claude [--out DIR]    generate the Claude Code managed settings and hook
   agent run claude [--env E] [--pass-env NAME]... [-- ARGS]
                                     start Claude Code with a clean environment
@@ -595,6 +599,58 @@ def cmd_audit(argv: Sequence[str]) -> int:
     return EXIT_OK
 
 
+def _print_trust(directory: str, data: Mapping[str, Any]) -> None:
+    def listed(names: Sequence[str]) -> str:
+        return ", ".join(names) or "none"
+
+    lines = [
+        f"project file: {data['path']}",
+        f"status: {data['status']}",
+        f"current sha256: {data['sha256'] or 'none'}",
+        f"approved sha256: {data['approvedSha256'] or 'none'}",
+    ]
+    command = f"modgudr trust {shlex.quote(directory)}"
+    if data["status"] == "removed":
+        lines.append(f"scope profiles after a revoke: {listed(data['scopeProfiles'])}")
+        following = f"{command} --revoke"
+    else:
+        lines.append(f"profiles: {listed(data['profiles'])}")
+        lines.append(f"overrides scope profiles: {listed(data['overrides'])}")
+        following = f"{command} --approve {data['sha256']}"
+    lines += [f"over the ceiling: {problem}" for problem in data["problems"]]
+    if data["diff"]:
+        lines += ["", data["diff"]]
+    lines += ["", "next:", f"  {following}"]
+    sys.stdout.write("\n".join(lines) + "\n")
+    sys.stdout.flush()
+
+
+def cmd_trust(argv: Sequence[str]) -> int:
+    parser = _parser(
+        "trust",
+        "Show, approve or revoke the approval of DIR/.modgudr/docker.yaml "
+        "(your own terminal only).",
+    )
+    parser.add_argument(
+        "dir", nargs="?", default=".", metavar="DIR", help="the project (default: here)"
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--show", action="store_true", help="compare with the approval (default)")
+    group.add_argument("--approve", metavar="SHA256", help="approve the file with this hash")
+    group.add_argument("--revoke", action="store_true", help="remove the approval")
+    ns = parser.parse_args(list(argv))
+    directory = os.path.realpath(ns.dir)
+    if ns.approve is not None:
+        data = _admin_result("trust-approve", {"project": directory, "sha256": ns.approve})
+        _note(f"approved {data['path']}")
+    elif ns.revoke:
+        data = _admin_result("trust-revoke", {"project": directory})
+        _note(f"revoked the approval of {data['path']}")
+    else:
+        _print_trust(directory, _admin_result("trust-show", {"project": directory}))
+    return EXIT_OK
+
+
 def cmd_agent_setup(argv: Sequence[str]) -> int:
     parser = _parser(
         "agent-setup",
@@ -696,6 +752,7 @@ COMMANDS: Mapping[str, Callable[[Sequence[str]], int]] = {
     "lock": cmd_lock,
     "audit": cmd_audit,
     "login": cmd_login,
+    "trust": cmd_trust,
     "agent-setup": cmd_agent_setup,
     "agent": cmd_agent,
     "doctor": cmd_doctor,

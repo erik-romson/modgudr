@@ -85,6 +85,20 @@ async def test_single_and_lifecycle_records(audit: AuditWriter, shortdir: Path) 
         await audit.event("nonsense")
 
 
+async def test_trust_is_a_lifecycle_record(audit: AuditWriter, shortdir: Path) -> None:
+    assert await audit.event(
+        "trust",
+        "a-1",
+        action="revoke",
+        path="/work/.modgudr/docker.yaml",
+        sha256=None,
+        previous="0" * 64,
+    )
+    record = read(shortdir / "audit")[0]
+    assert (record["type"], record["auditId"], record["action"]) == ("trust", "a-1", "revoke")
+    assert (record["sha256"], record["previous"]) == (None, "0" * 64)
+
+
 async def test_reserved_fields_cannot_be_overridden(audit: AuditWriter) -> None:
     with pytest.raises(AuditUnavailable):
         await audit.decision("a-1", ts="yesterday")

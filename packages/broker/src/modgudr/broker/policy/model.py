@@ -58,6 +58,7 @@ RESERVED_NAMES = frozenset(
         "agent-setup",
         "agent-docs",
         "login",
+        "trust",
         "help",
         "version",
     }

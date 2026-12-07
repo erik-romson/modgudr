@@ -37,6 +37,7 @@ LIFECYCLE_TYPES = frozenset(
         "lock",
         "isolation.changed",
         "audit.probe",
+        "trust",
     }
 )
 
