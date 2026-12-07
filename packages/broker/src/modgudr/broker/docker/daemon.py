@@ -75,6 +75,11 @@ def _message(content: bytes) -> str:
         return "no message"
 
 
+def error_answer(status: int, content: bytes) -> DaemonError:
+    """The error for an answer the broker did not want."""
+    return DaemonError(f"the Docker daemon answered {status}: {_message(content)}")
+
+
 class Upstream:
     """One connection to the daemon. It carries one request."""
 
@@ -142,6 +147,19 @@ class Daemon:
     ) -> bytes:
         """A request of the broker's own, with `body` as JSON. Returns the answer's body. Raises
         DaemonError, with the daemon's message when it answers anything but `status`."""
+        answered, content = await self.ask(method, path, query, body)
+        if answered != status:
+            raise error_answer(answered, content)
+        return content
+
+    async def ask(
+        self,
+        method: str,
+        path: str,
+        query: Iterable[tuple[str, str]] = (),
+        body: object = None,
+    ) -> tuple[int, bytes]:
+        """Like `call`, for the caller that reads the status itself."""
         target = f"/v{format_version(MIN_API)}{path}"
         if body is None:
             encoded = encode_request(method, target, query)
@@ -151,9 +169,7 @@ class Daemon:
         async with self.connect() as upstream:
             response = await upstream.request(method, encoded)
             content = await upstream.read(response)
-        if response.status != status:
-            raise DaemonError(f"the Docker daemon answered {response.status}: {_message(content)}")
-        return content
+        return response.status, content
 
     async def shared_version(self) -> Version:
         """The newest API version a client may use: the daemon's, at most MAX_API. Asked with the

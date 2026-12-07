@@ -87,11 +87,7 @@ class Resources:
         async with state.lock:
             # Taken before the daemon is asked: a create it answers meanwhile is in one of the two.
             taken = set(state.in_flight)
-            owner = {
-                labels.BROKER: self._install_id,
-                labels.OWNER: session.key,
-                labels.ROLE: labels.WORKLOAD,
-            }
+            owner = labels.workload_labels(self._install_id, session)
             query = [("all", "1"), _label_filter(owner)]
             content = await self._daemon.call("GET", "/containers/json", query)
             for container in _parse(_CONTAINERS, content):

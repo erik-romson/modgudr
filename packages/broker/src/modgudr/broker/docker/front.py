@@ -12,12 +12,13 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import cast
 
 from ..audit import AuditUnavailable, AuditWriter, new_audit_id
 from ..server import Channel, SupportsGetsockopt
+from . import containers
 from .create import CreateContext, check_create, check_query
 from .daemon import (
     MIN_API,
@@ -195,6 +196,7 @@ class DockerFront:
         #: Whether nothing of this request is left to read.
         complete = False
         slot: Slot | None = None
+        allowed: containers.Allowed | None = None
         try:
             async with asyncio.timeout(IDLE):
                 request = await read_request(conn.reader)
@@ -209,14 +211,23 @@ class DockerFront:
                 complete = True
             profiles = await self._profiles(session)
             await self._check_version(api, path)
-            if (request.method, path) not in ROUTES:
+            route = containers.route(request.method, path)
+            if route is None and (request.method, path) not in ROUTES:
                 message = f"{request.method} {path} is not allowed through docker.sock"
                 raise Refusal(403, "route", f"modgudr: {message}")
             if not complete:
                 conn.writer.write(encode_response_head(100, reason_phrase(100), ()))
                 body = await _read_request_body(conn, request)
                 complete = True
-            if path == CREATE:
+            if route is not None:
+                allowed = await containers.allow(
+                    route,
+                    request.query,
+                    daemon=self._daemon,
+                    install_id=self.install_id,
+                    session=session,
+                )
+            elif path == CREATE:
                 slot = await self._check_create(session, profiles, request, body)
             await self._audit.decision(audit_id, **fields)
         except AuditUnavailable:
@@ -229,7 +240,7 @@ class DockerFront:
         except Refusal as exc:
             refusal = exc
         else:
-            return await self._forward(conn, request, api, path, body, audit_id, slot)
+            return await self._forward(conn, request, api, path, body, audit_id, slot, allowed)
         finally:
             if slot is not None:
                 slot.release()
@@ -336,6 +347,7 @@ class DockerFront:
         body: bytes | None,
         audit_id: str,
         slot: Slot | None,
+        allowed: containers.Allowed | None,
     ) -> bool:
         """Forward an audited request. False when the connection has to close."""
         started = time.monotonic()
@@ -347,17 +359,24 @@ class DockerFront:
             for name in _REQUEST_HEADERS
             for value in header_values(request.headers, name.lower())[:1]
         ]
+        target, query = path, request.query
+        if allowed is not None:
+            target, query = allowed.path, allowed.query
+            headers = [(name, value) for name, value in headers if name != "Content-Type"]
+            body = b"" if request.method == "POST" else None
         if slot is not None:
             headers = [(name, value) for name, value in headers if name != "Content-Type"]
             headers.append(("Content-Type", "application/json"))
             body = json.dumps(slot.plan.body).encode("ascii")
-        encoded = encode_request(request.method, prefix + path, request.query, headers, body)
+        encoded = encode_request(request.method, prefix + target, query, headers, body)
         try:
             if slot is not None:
                 await self._resources.ensure_network(slot, audit_id)
             async with self._daemon.connect() as upstream:
-                response = await upstream.request(request.method, encoded)
-                return await _relay(conn, request, path, upstream, response, answer, slot)
+                exchange = _exchange(conn, request, path, upstream, encoded, answer, slot, allowed)
+                if allowed is not None and allowed.streams:
+                    return await _while_connected(conn, exchange)
+                return await exchange
         except DaemonError as exc:
             if slot is not None:
                 # Before the answer, so that the client can try again at once.
@@ -390,6 +409,40 @@ def _split_version(path: str) -> tuple[str | None, str]:
     return None, path
 
 
+async def _while_connected(conn: _Connection, exchange: Coroutine[None, None, bool]) -> bool:
+    """Run `exchange` until it ends or the client closes, however silent the daemon is. What the
+    client sends meanwhile is dropped: the answer to a stream is the connection's last."""
+
+    async def gone() -> None:
+        with contextlib.suppress(ConnectionError):
+            while await conn.reader.read(64 * 1024):
+                pass
+
+    relay = asyncio.create_task(exchange)
+    left = asyncio.create_task(gone())
+    try:
+        await asyncio.wait((relay, left), return_when=asyncio.FIRST_COMPLETED)
+        return relay.result() if relay.done() else False
+    finally:
+        relay.cancel()
+        left.cancel()
+        await asyncio.gather(relay, left, return_exceptions=True)
+
+
+async def _exchange(
+    conn: _Connection,
+    request: Request,
+    path: str,
+    upstream: Upstream,
+    encoded: bytes,
+    answer: _Answer,
+    slot: Slot | None,
+    allowed: containers.Allowed | None,
+) -> bool:
+    response = await upstream.request(request.method, encoded)
+    return await _relay(conn, request, path, upstream, response, answer, slot, allowed)
+
+
 async def _relay(
     conn: _Connection,
     request: Request,
@@ -398,6 +451,7 @@ async def _relay(
     response: Response,
     answer: _Answer,
     slot: Slot | None,
+    allowed: containers.Allowed | None,
 ) -> bool:
     """Pass the daemon's answer on, with the API version both sides speak. False when the
     connection has to close."""
@@ -409,7 +463,7 @@ async def _relay(
         headers = [
             (k, format_version(newest) if k.lower() == "api-version" else v) for k, v in headers
         ]
-    keep = request.keep_alive
+    keep = request.keep_alive and not (allowed is not None and allowed.streams)
     content: bytes | None = None
     chunked = False
     if newest is not None and response.status == 200 and path == "/version":
@@ -417,6 +471,8 @@ async def _relay(
     elif slot is not None:
         content = await upstream.read(response)
         slot.answered(response.status, content)
+    elif allowed is not None and allowed.rewrite is not None and response.status == 200:
+        content = allowed.rewrite(await upstream.read(response))
     if content is not None:
         headers = [(k, v) for k, v in headers if k.lower() != "content-length"]
         headers.append(("Content-Length", str(len(content))))

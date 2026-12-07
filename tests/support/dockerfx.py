@@ -111,6 +111,8 @@ class FakeDaemon:
     #: Every request, in order.
     requests: list[Message] = field(default_factory=list[Message])
     connects: int = 0
+    #: Asked for a handler when nothing is scripted for the method and path.
+    otherwise: Callable[[str, str], Handler | None] | None = None
     _script: dict[tuple[str, str], Handler] = field(default_factory=dict[tuple[str, str], Handler])
 
     @property
@@ -190,7 +192,10 @@ class FakeDaemon:
             path = target.partition("?")[0]
             if path.startswith("/v1."):
                 path = "/" + path.split("/", 2)[2]
-            await self._script.get((method, path), self._default(path))(request, reader, writer)
+            handler = self._script.get((method, path))
+            if handler is None and self.otherwise is not None:
+                handler = self.otherwise(method, path)
+            await (handler or self._default(path))(request, reader, writer)
         except ConnectionError:
             pass
         finally:
@@ -208,7 +213,8 @@ class FakeDaemon:
 
 @dataclass
 class FakeEngine:
-    """Networks and containers behind a `FakeDaemon`: list by label, and create."""
+    """Networks and containers behind a `FakeDaemon`: list by label, create, inspect by name, id
+    or the start of an id, and `204` for what else is asked of a container."""
 
     daemon: FakeDaemon
     networks: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
@@ -217,12 +223,34 @@ class FakeEngine:
     errors: dict[str, tuple[int, str]] = field(default_factory=dict[str, tuple[int, str]])
 
     def __post_init__(self) -> None:
+        self.daemon.otherwise = self._container
         self.daemon.on("GET", "/networks", self._list(self.networks))
         self.daemon.on("GET", "/containers/json", self._list(self.containers))
         self.daemon.on("POST", "/networks/create", self._create("/networks/create", self.networks))
         self.daemon.on(
             "POST", "/containers/create", self._create("/containers/create", self.containers)
         )
+
+    def add(self, container_id: str, name: str, labels: Mapping[str, str]) -> None:
+        self.containers.append({"Id": container_id, "Name": f"/{name}", "Labels": dict(labels)})
+
+    def _container(self, method: str, path: str) -> Handler | None:
+        parts = path.split("/")[1:]
+        if len(parts) < 2 or parts[0] != "containers":
+            return None
+        ref = parts[1]
+        found = [c for c in self.containers if ref in (c["Id"], c.get("Name", "")[1:])]
+        found = found or [c for c in self.containers if c["Id"].startswith(ref)]
+        if len(found) > 1:
+            message = f"multiple IDs found with provided prefix: {ref}"
+            return self.daemon.answer({"message": message}, 400)
+        if not found:
+            return self.daemon.answer({"message": f"No such container: {ref}"}, 404)
+        if method == "GET" and parts[2:] == ["json"]:
+            (container,) = found
+            config = {"Labels": container["Labels"]}
+            return self.daemon.answer({"Id": container["Id"], "Config": config})
+        return self.daemon.answer(b"", 204)
 
     def sent(self, path: str) -> list[dict[str, Any]]:
         """The bodies of the `POST` requests for `path`, in order."""

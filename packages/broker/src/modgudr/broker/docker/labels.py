@@ -27,6 +27,11 @@ def profile_labels(install_id: str, session: AgentSession, profile: str) -> dict
     }
 
 
+def workload_labels(install_id: str, session: AgentSession) -> dict[str, str]:
+    """What makes a container one of the session's workloads: it carries all of these."""
+    return {BROKER: install_id, OWNER: session.key, ROLE: WORKLOAD}
+
+
 def network_name(session: AgentSession, profile: str) -> str:
     """The profile network's name."""
     digest = hashlib.sha256(session.key.encode()).hexdigest()
