@@ -63,3 +63,18 @@ def test_the_pinned_text_has_the_digest_and_no_tag() -> None:
 def test_references_that_are_refused(text: str) -> None:
     with pytest.raises(ValueError, match="invalid image reference"):
         parse_image(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "familiar"),
+    [
+        ("docker.io/library/postgres:17", "postgres"),
+        ("testcontainers/ryuk", "testcontainers/ryuk"),
+        ("docker.io/library/a/b", "library/a/b"),
+        ("registry.example.com/library/a", "registry.example.com/library/a"),
+    ],
+)
+def test_the_familiar_name(text: str, familiar: str) -> None:
+    image = parse_image(text)
+    assert image.familiar == familiar
+    assert parse_image(familiar).name == image.name

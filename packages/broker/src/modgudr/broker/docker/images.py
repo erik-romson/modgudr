@@ -39,6 +39,14 @@ class ImageRef:
         return f"{self.registry}/{self.path}"
 
     @property
+    def familiar(self) -> str:
+        """The name as Docker shows it: `postgres` for `docker.io/library/postgres`."""
+        if self.registry != DEFAULT_REGISTRY:
+            return self.name
+        short = self.path.removeprefix(_OFFICIAL_PREFIX)
+        return self.path if "/" in short else short
+
+    @property
     def pinned(self) -> str:
         """`<repository>@<digest>`, which names one image whatever the tag points to."""
         if self.digest is None:

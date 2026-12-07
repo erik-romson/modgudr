@@ -1,7 +1,7 @@
 """A Testcontainers PostgreSQL test (Java, in `testcontainers/`) through `docker.sock`.
 
-Testcontainers finds the database's port in the rewritten `inspect` answer. Two of its defaults are
-changed: Ryuk is off, and `useFilter` in the `pom.xml` keeps it from listing the daemon's images.
+Testcontainers finds the image in the filtered image list, and the database's port in the rewritten
+`inspect` answer. One of its defaults is changed: Ryuk is off.
 """
 
 from __future__ import annotations
@@ -120,6 +120,7 @@ def test_postgresql(live: LiveDocker, shortdir: Path, monkeypatch: pytest.Monkey
         if r["type"] == "decision" and r.get("channel") == "docker"
     }
     assert {
+        ("GET", "/images/json"),
         ("POST", "/containers/create"),
         ("POST", "/containers/ID/start"),
         ("GET", "/containers/ID/json"),

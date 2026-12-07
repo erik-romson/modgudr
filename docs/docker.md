@@ -197,10 +197,9 @@ finds nothing.
 
 The allowed requests are `_ping`, `version`, `info`; for containers create, list, inspect, start,
 stop, kill, wait, resize, logs, attach, exec and remove; for exec start, inspect and resize; and
-image pull and image inspect of listed images. Everything else gets 403, among them `build`,
-`cp` (the archive endpoint), networks, volumes, events, restart, rename, update, pause, top, stats
-and the image list. So `docker build`, `docker cp`, `docker images` and `docker compose` do not
-work.
+image pull, image inspect and the image list, for listed images only. Everything else gets 403, among them `build`,
+`cp` (the archive endpoint), networks, volumes, events, restart, rename, update, pause, top and
+stats. So `docker build`, `docker cp` and `docker compose` do not work.
 
 A create is refused when its body asks for more than this. The message names the keys.
 
@@ -225,6 +224,8 @@ Other limits:
 - `docker ps` refuses the filters `before` and `since`; `kill` takes the signals HUP, INT, QUIT,
   KILL, TERM, USR1 and USR2.
 - `docker image inspect --platform` is refused, and an image id is not a listed name (404).
+- `docker images` shows the profiles' names of the images that the daemon has. It can filter by an
+  exact name, without wildcards.
 - Detach keys (`--detach-keys`, or `detachKeys` in a client's config) are refused for exec.
 - Two profiles named `x` and `x-out` in one session clash on a network name; the second gets 502.
 
@@ -280,7 +281,6 @@ the sandbox. The rest is read from the libraries' sources and was not tried.
 
 | Testcontainers feature | Through `docker.sock` |
 | --- | --- |
-| Any container, with the defaults | fails on `GET /images/json`; set `-DuseFilter=true` in the test JVM (an internal switch that a later version may drop) |
 | Ryuk | must be off: it needs the daemon's socket mounted. The managed settings set `TESTCONTAINERS_RYUK_DISABLED=true` |
 | `Wait.forListeningPort()` (the default wait of `GenericContainer` with exposed ports) and `execInContainer` | fail with 400: docker-java starts an exec without `Upgrade: tcp` when there is no stdin. Waits on a log message or HTTP do not use exec |
 | More than 30 s between two Docker calls | the next POST can fail: the broker closes an idle connection after 30 s, and docker-java does not repeat a POST |

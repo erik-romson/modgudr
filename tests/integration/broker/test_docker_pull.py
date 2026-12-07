@@ -10,7 +10,7 @@ import logging
 import os
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 
 import pytest
 
@@ -276,3 +276,97 @@ async def test_an_image_no_profile_lists_is_not_there(
         answer = await send(env, "GET", f"/v1.47/images/{name}/json")
     assert (answer.status, answer.message) == (404, f"No such image: {name}")
     assert not [line for line in daemon.lines if "/images/" in line]
+
+
+# --- the image list ------------------------------------------------------------------------------
+
+
+def image(number: int, *digests: str, tags: tuple[str, ...] = ()) -> dict[str, object]:
+    """An image as the daemon lists it, with details that a client must not get."""
+    return {
+        "Id": f"sha256:{number:064x}",
+        "ParentId": "sha256:parent",
+        "RepoTags": list(tags),
+        "RepoDigests": list(digests),
+        "Created": number,
+        "Size": 100 + number,
+        "SharedSize": 7,
+        "Labels": {"n": str(number)},
+        "Containers": 3,
+        "Manifests": [{"ImageData": {"Containers": ["foreign-container"]}}],
+    }
+
+
+DAEMON_IMAGES = [
+    image(1, f"alpine@{DIGEST}", f"secret/copy@{DIGEST}", tags=("alpine:3.22", "secret/copy:1")),
+    image(2, f"registry.example.com/team/server@{PRIVATE_DIGEST}"),
+    # The listed name with another digest, the listed digest under another name, and no name.
+    image(3, f"alpine@{PRIVATE_DIGEST}", tags=("alpine:latest",)),
+    image(4, f"busybox@{DIGEST}", tags=("busybox:latest",)),
+    image(5, f"<none>@{DIGEST}", tags=("<none>:<none>",)),
+    {**image(6, tags=("local:1",)), "RepoDigests": None},
+]
+
+
+async def listed(env: BrokerEnv, daemon: FakeDaemon, asked: str = "") -> list[dict[str, object]]:
+    daemon.reply("GET", "/images/json", DAEMON_IMAGES)
+    async with running(env):
+        answer = await send(env, "GET", f"/v1.47/images/json{asked}")
+    assert answer.status == 200, answer.body
+    assert daemon.lines[-1] == "GET /v1.47/images/json?digests=1"
+    return json.loads(answer.body)
+
+
+@pytest.mark.parametrize("asked", ["", "?all=1&digests=0&shared-size=1&manifests=1&filters=%7B%7D"])
+async def test_the_list_has_only_listed_images(
+    env: BrokerEnv, daemon: FakeDaemon, asked: str
+) -> None:
+    alpine, server = await listed(env, daemon, asked)
+    assert alpine == {
+        "Id": f"sha256:{1:064x}",
+        "ParentId": "",
+        "RepoTags": ["alpine:3.22"],
+        "RepoDigests": [f"alpine@{DIGEST}"],
+        "Created": 1,
+        "Size": 101,
+        "SharedSize": -1,
+        "Labels": {"n": "1"},
+        "Containers": -1,
+    }
+    # The daemon has no tag for an image that was pulled by digest. The profile has.
+    assert server["RepoTags"] == ["registry.example.com/team/server:1.4"]
+
+
+@pytest.mark.parametrize(
+    ("reference", "ids"),
+    [
+        ("alpine", [1]),
+        ("docker.io/library/alpine:3.22", [1]),
+        ("alpine:latest", []),
+        ("busybox", []),
+        ("registry.example.com/team/server:1.4", [2]),
+    ],
+)
+async def test_the_list_filtered_by_reference(
+    env: BrokerEnv, daemon: FakeDaemon, reference: str, ids: list[int]
+) -> None:
+    filters = quote(json.dumps({"reference": {reference: True}}))
+    found = await listed(env, daemon, f"?filters={filters}")
+    assert [item["Created"] for item in found] == ids
+
+
+@pytest.mark.parametrize(
+    ("asked", "status"),
+    [
+        ("foo=1", 403),
+        ("all=1&all=0", 400),
+        ("filters=x", 400),
+        ("filters=" + quote('{"since": ["alpine"]}'), 403),
+        ("filters=" + quote('{"reference": ["alp*"]}'), 400),
+    ],
+)
+async def test_a_refused_list(env: BrokerEnv, daemon: FakeDaemon, asked: str, status: int) -> None:
+    async with running(env):
+        answer = await send(env, "GET", f"/v1.47/images/json?{asked}")
+    assert answer.status == status
+    assert not [line for line in daemon.lines if "/images/json" in line]

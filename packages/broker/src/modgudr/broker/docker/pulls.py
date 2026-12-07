@@ -1,4 +1,5 @@
-"""Pulls and image inspects: only of images the session's profiles list, and always by digest.
+"""Pulls, image inspects and the image list: only images the session's profiles list, and always
+by digest.
 
 The daemon gets the profile's repository and digest, whatever the client wrote. A client's
 `X-Registry-Auth` is never passed on; the broker sends its own (`credentials.py`).
@@ -6,11 +7,13 @@ The daemon gets the profile's repository and digest, whatever the client wrote. 
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from .containers import Allowed, Query
 from .credentials import RegistryCredentials
@@ -23,9 +26,14 @@ from .refusal import Refusal
 
 RULE = "query"
 PULL = "/images/create"
+LIST = "/images/json"
 
 _INSPECT = re.compile(r"/images/(.+)/json")
 _PULL_KEYS = frozenset({"fromImage", "tag", "platform"})
+#: All but `filters` only ask for details that the list never gives, so they change nothing.
+_LIST_KEYS = frozenset({"all", "digests", "shared-size", "manifests", "filters"})
+#: Both forms of the daemon's `filters`, as in `containers.py`.
+_FILTERS = TypeAdapter(dict[str, list[str] | dict[str, bool]])
 #: More than one message of a pull's progress.
 _TAIL = 64 * 1024
 
@@ -44,16 +52,32 @@ class _Progress(BaseModel):
 _PROGRESS = TypeAdapter(_Progress)
 
 
+class _Image(BaseModel):
+    """What the list keeps of an image of the daemon."""
+
+    Id: str
+    Created: int
+    Size: int
+    RepoDigests: list[str] | None = None
+    Labels: dict[str, str] | None = None
+
+
+_IMAGES = TypeAdapter(list[_Image])
+
+
 @dataclass(frozen=True)
 class Route:
-    #: The client's reference to the image of an inspect. None for a pull.
+    #: The client's reference to the image of an inspect. None for a pull and the list.
     ref: str | None
+    lists: bool = False
 
 
 def route(method: str, path: str) -> Route | None:
     """The endpoint of this module that a request is for, if any."""
     if (method, path) == ("POST", PULL):
         return Route(None)
+    if (method, path) == ("GET", LIST):
+        return Route(None, lists=True)
     match = _INSPECT.fullmatch(path)
     return Route(match[1]) if method == "GET" and match is not None else None
 
@@ -68,6 +92,8 @@ async def allow(
     """Check a request of a route. Raises Refusal."""
     if found.ref is not None:
         return _inspect(found.ref, request.query, profiles)
+    if found.lists:
+        return _list(request.query, profiles)
     given, wanted = _wanted(request.query)
     image = _listed(profiles, wanted)
     if image is None:
@@ -133,6 +159,74 @@ def _inspect(ref: str, query: Query, profiles: Mapping[str, Profile]) -> Allowed
     return Allowed(f"/images/{image.pinned}/json", ())
 
 
+def _list(query: Query, profiles: Mapping[str, Profile]) -> Allowed:
+    """The daemon is asked for everything; `_only_listed` makes the answer."""
+    given = _unique(query, _LIST_KEYS)
+    try:
+        filters = _FILTERS.validate_json(given.get("filters", "{}"), strict=True)
+    except ValidationError:
+        message = "modgudr: filters: expected a JSON object of names and their values"
+        raise Refusal(400, RULE, message) from None
+    for name in filters:
+        if name != "reference":
+            raise Refusal(403, RULE, f"modgudr: the filter {name!r} is not allowed")
+    try:
+        wanted = [parse_image(text) for text in filters.get("reference", ())]
+    except ValueError as exc:
+        raise Refusal(400, RULE, f"modgudr: {exc}") from exc
+    images = {
+        image
+        for profile in profiles.values()
+        for image in profile.images
+        if not wanted or any(_means(ref, image) for ref in wanted)
+    }
+    in_order = sorted(images, key=str)
+    return Allowed(LIST, (("digests", "1"),), rewrite=partial(_only_listed, images=in_order))
+
+
+def _means(wanted: ImageRef, image: ImageRef) -> bool:
+    """Whether a `reference` filter is for this image. Without a tag it is for every tag."""
+    return (
+        wanted.name == image.name
+        and wanted.tag in (None, image.tag)
+        and wanted.digest in (None, image.digest)
+    )
+
+
+def _only_listed(content: bytes, *, images: Sequence[ImageRef]) -> bytes:
+    """The daemon's list with only `images`, under the profiles' names. The daemon's other names of
+    an image, and what uses it, stay hidden."""
+    answer: list[dict[str, object]] = []
+    for found in parse_answer(_IMAGES, content):
+        digests = {_pinned(text) for text in found.RepoDigests or ()}
+        names = [image for image in images if image.pinned in digests]
+        if names:
+            tags = [f"{image.familiar}:{image.tag}" for image in names if image.tag is not None]
+            pinned = [f"{image.familiar}@{image.digest}" for image in names]
+            answer.append(
+                {
+                    "Id": found.Id,
+                    "ParentId": "",
+                    "RepoTags": tags,
+                    "RepoDigests": list(dict.fromkeys(pinned)),
+                    "Created": found.Created,
+                    "Size": found.Size,
+                    "SharedSize": -1,
+                    "Labels": found.Labels,
+                    "Containers": -1,
+                }
+            )
+    return json.dumps(answer, separators=(",", ":")).encode("ascii")
+
+
+def _pinned(text: str) -> str | None:
+    """A `RepoDigests` entry in normal form. None for one that no profile can list."""
+    try:
+        return parse_image(text).pinned
+    except ValueError:
+        return None
+
+
 def _listed(profiles: Mapping[str, Profile], wanted: ImageRef) -> ImageRef | None:
     try:
         return listed_image(profiles, wanted)
@@ -140,16 +234,22 @@ def _listed(profiles: Mapping[str, Profile], wanted: ImageRef) -> ImageRef | Non
         raise Refusal(403, "image", f"modgudr: {exc}") from exc
 
 
-def _wanted(query: Query) -> tuple[Mapping[str, str], ImageRef]:
-    """The query of a pull and the image it names: `fromImage=name@digest`, or `fromImage=name`
-    with a tag or a digest in `tag`."""
+def _unique(query: Query, keys: frozenset[str]) -> Mapping[str, str]:
+    """The query as a mapping, with only these keys."""
     given: dict[str, str] = {}
     for key, value in query:
-        if key not in _PULL_KEYS:
+        if key not in keys:
             raise Refusal(403, RULE, f"modgudr: the query key {key!r} is not allowed")
         if key in given:
             raise Refusal(400, RULE, f"modgudr: the query key {key!r} is given twice")
         given[key] = value
+    return given
+
+
+def _wanted(query: Query) -> tuple[Mapping[str, str], ImageRef]:
+    """The query of a pull and the image it names: `fromImage=name@digest`, or `fromImage=name`
+    with a tag or a digest in `tag`."""
+    given = _unique(query, _PULL_KEYS)
     name = given.get("fromImage")
     if name is None:
         raise Refusal(400, RULE, "modgudr: fromImage is needed")
