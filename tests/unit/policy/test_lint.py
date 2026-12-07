@@ -1,10 +1,13 @@
 import io
+import shutil
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
+
 import modgudr.broker.policy.lint as lint_module
 from modgudr.broker.policy.lint import Finding, lint_main, lint_policy
-from tests.support.policyfx import ME, copy_valid, fake_fstat, fake_registry, put
+from tests.support.policyfx import DATA, ME, copy_valid, fake_fstat, fake_registry, put
 
 
 def lint(policy_dir: Path, **kwargs: object) -> list[Finding]:
@@ -200,3 +203,126 @@ def test_lint_main_defaults_to_policy_d_under_modgudr_home(shortdir: Path) -> No
     assert code == 78
     assert str(shortdir / "policy.d") in out.getvalue()
     assert lint_module.EXIT_CONFIG == 78
+
+
+DIGEST = "sha256:" + "0" * 64
+OTHER_DIGEST = "sha256:" + "1" * 64
+TARGET_RULE = (
+    "info: docker: egress hosts are checked against target destinations when the broker starts"
+)
+
+
+def docker_policy(dst: Path, profiles: str, *, path: str | None = None) -> Path:
+    """The docker company file and one scope with `profiles` (YAML flow mappings, one per line)."""
+    policy_dir = dst / "policy.d"
+    policy_dir.mkdir()
+    put(policy_dir, "00-company.yaml", (DATA / "valid" / "docker" / "00-company.yaml").read_text())
+    body = "".join(f"        {line}\n" for line in profiles.splitlines())
+    put(
+        policy_dir,
+        "55-docker.yaml",
+        f"docker:\n  daemon: /d.sock\nscopes:\n  shop:\n    paths: [{path or dst}]\n"
+        f"    docker:\n      profiles:\n{body}",
+    )
+    return policy_dir
+
+
+def run_lint_main(policy_dir: Path) -> tuple[int, str]:
+    out = io.StringIO()
+    code = lint_main(
+        ["--policy-dir", str(policy_dir)],
+        fake_registry(),
+        out=out,
+        uid=ME,
+        fstat=fake_fstat(policy_dir, {"00-company.yaml": 0}),
+    )
+    return code, out.getvalue()
+
+
+def test_the_docker_schema_gives_only_the_info_line(shortdir: Path) -> None:
+    policy_dir = shortdir / "policy.d"
+    policy_dir.mkdir()
+    for source in (DATA / "valid" / "docker").glob("*.yaml"):
+        shutil.copyfile(source, policy_dir / source.name)
+        (policy_dir / source.name).chmod(0o644)
+    home = shortdir / "u"
+    (home / "projects" / "shop").mkdir(parents=True)
+    assert [str(f) for f in lint(policy_dir, user_home=home)] == [TARGET_RULE]
+
+
+@pytest.mark.parametrize(
+    "profiles",
+    [
+        f"a: {{images: [alpine:3@{DIGEST}]}}\nb: {{images: [alpine:3@{DIGEST}]}}",
+        # The image is the repository and the digest, however it is written.
+        f"a: {{images: [alpine@{DIGEST}]}}\nb: {{images: [docker.io/library/alpine:3@{DIGEST}]}}",
+    ],
+)
+def test_one_image_in_two_profiles_is_one_error(shortdir: Path, profiles: str) -> None:
+    policy_dir = docker_policy(shortdir, profiles)
+    findings = lint(policy_dir)
+    [error] = messages(findings, "error")
+    assert "'a', 'b' list the same image docker.io/library/alpine@sha256:" in error
+    assert messages(findings, "warning") == []
+    assert run_lint_main(policy_dir)[0] == 78
+
+
+@pytest.mark.parametrize(
+    "profiles",
+    [
+        f"a: {{images: [alpine:3@{DIGEST}]}}\nb: {{images: [alpine:3@{OTHER_DIGEST}]}}",
+        f"a: {{images: [alpine:3@{DIGEST}, alpine:3@{OTHER_DIGEST}]}}",
+    ],
+)
+def test_one_tag_with_two_digests_is_one_error(shortdir: Path, profiles: str) -> None:
+    policy_dir = docker_policy(shortdir, profiles)
+    findings = lint(policy_dir)
+    [error] = messages(findings, "error")
+    assert "the tag docker.io/library/alpine:3 maps to more than one digest" in error
+    assert messages(findings, "warning") == []
+    assert run_lint_main(policy_dir)[0] == 78
+
+
+def test_two_scopes_may_share_an_image_and_a_tag(shortdir: Path) -> None:
+    policy_dir = docker_policy(shortdir, f"a: {{images: [alpine:3@{DIGEST}]}}")
+    put(
+        policy_dir,
+        "56-other.yaml",
+        "scopes:\n  other:\n    paths: [/]\n    docker:\n      profiles:\n"
+        f"        a: {{images: [alpine:3@{DIGEST}]}}\n",
+    )
+    put(
+        policy_dir,
+        "57-third.yaml",
+        "scopes:\n  third:\n    paths: [/tmp]\n    docker:\n      profiles:\n"
+        f"        a: {{images: [alpine:3@{OTHER_DIGEST}]}}\n",
+    )
+    assert [str(f) for f in lint(policy_dir)] == [TARGET_RULE]
+
+
+def test_the_target_rule_is_one_info_line(shortdir: Path) -> None:
+    policy_dir = docker_policy(shortdir, f"a: {{images: [alpine@{DIGEST}]}}")
+    assert [str(f) for f in lint(policy_dir)] == [TARGET_RULE]
+
+
+@pytest.mark.parametrize("host", ["localhost", "host.docker.internal", "Gateway.Docker.Internal"])
+def test_an_egress_host_on_the_mac_is_one_warning(shortdir: Path, host: str) -> None:
+    policy_dir = docker_policy(
+        shortdir, f'a: {{images: [alpine@{DIGEST}], egress: ["{host}:5432"]}}'
+    )
+    findings = lint(policy_dir)
+    assert messages(findings, "error") == []
+    [warning] = messages(findings, "warning")
+    assert f"scopes.shop.docker.profiles.a.egress[0]: {host.lower()}:5432" in warning
+    assert run_lint_main(policy_dir)[0] == 0
+
+
+def test_a_missing_scope_path_is_one_warning(shortdir: Path) -> None:
+    missing = shortdir / "gone"
+    policy_dir = docker_policy(shortdir, f"a: {{images: [alpine@{DIGEST}]}}", path=str(missing))
+    findings = lint(policy_dir)
+    assert messages(findings, "error") == []
+    [warning] = messages(findings, "warning")
+    assert "scopes.shop.paths[0]" in warning and "gone does not exist" in warning
+    code, out = run_lint_main(policy_dir)
+    assert code == 0 and "does not exist" in out

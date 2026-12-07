@@ -16,6 +16,7 @@ from typing import Literal, Protocol, TextIO
 
 from modgudr.client import paths
 
+from ..docker.model import ScopeConfig
 from .load import Fstat, Policy, PolicyError, load_policy
 from .model import RISK_CLASSES, RuleBlock
 from .registry import ConnectorPolicy, PolicyRegistry, action_matches
@@ -23,6 +24,8 @@ from .registry import ConnectorPolicy, PolicyRegistry, action_matches
 Severity = Literal["error", "warning", "info"]
 EXIT_CONFIG = 78
 EXIT_USAGE = 64
+#: Names by which a workload would reach the Mac through Docker Desktop.
+_MAC_HOSTS = frozenset({"host.docker.internal", "gateway.docker.internal"})
 
 
 @dataclass(frozen=True)
@@ -70,9 +73,12 @@ def lint_policy(
     uid: int | None = None,
     fstat: Fstat = os.fstat,
     store_session: StoreSession | None = None,
+    user_home: Path | None = None,
 ) -> LintReport:
     try:
-        policy = load_policy(policy_dir, registry, dev=dev, uid=uid, fstat=fstat)
+        policy = load_policy(
+            policy_dir, registry, dev=dev, uid=uid, fstat=fstat, user_home=user_home
+        )
     except PolicyError as exc:
         return LintReport(tuple(Finding("error", p.file, p.key, p.message) for p in exc.problems))
     findings: list[Finding] = []
@@ -81,6 +87,7 @@ def lint_policy(
     _lint_environments(policy, registry, findings)
     _lint_targets(policy, registry, findings)
     _lint_pins(policy, store_session, findings)
+    _lint_docker(policy, registry, findings)
     return LintReport(tuple(findings))
 
 
@@ -196,6 +203,72 @@ def _lint_pins(policy: Policy, store_session: StoreSession | None, findings: lis
             continue
         for problem in store_session.check_pins(name, target.secret):
             findings.append(Finding("error", None, key, problem))
+
+
+def _lint_docker(policy: Policy, registry: PolicyRegistry, findings: list[Finding]) -> None:
+    if policy.docker is None:
+        return
+    findings.append(
+        Finding(
+            "info",
+            None,
+            "docker",
+            "egress hosts are checked against target destinations when the broker starts",
+        )
+    )
+    for name, scope in policy.docker.scopes.items():
+        _lint_scope_paths(name, scope, findings)
+        _lint_scope_images(name, scope, findings)
+        _lint_scope_egress(name, scope, findings)
+
+
+def _lint_scope_paths(name: str, scope: ScopeConfig, findings: list[Finding]) -> None:
+    for index, path in enumerate(scope.paths):
+        if not Path(path).exists():
+            key = f"scopes.{name}.paths[{index}]"
+            findings.append(Finding("warning", None, key, f"{path} does not exist"))
+
+
+def _lint_scope_images(name: str, scope: ScopeConfig, findings: list[Finding]) -> None:
+    """Within one scope an image belongs to one profile and a tag names one digest."""
+    key = f"scopes.{name}.docker.profiles"
+    # Dicts with None values are ordered sets.
+    profiles: dict[str, dict[str, None]] = {}
+    digests: dict[str, dict[str, None]] = {}
+    for profile_name, profile in scope.docker.profiles.items():
+        for image in profile.images:
+            assert image.digest is not None  # the model refuses a profile image without one
+            profiles.setdefault(f"{image.name}@{image.digest}", {})[profile_name] = None
+            if image.tag is not None:
+                digests.setdefault(f"{image.name}:{image.tag}", {})[image.digest] = None
+    for image_name, listed_by in profiles.items():
+        if len(listed_by) > 1:
+            names = ", ".join(repr(profile_name) for profile_name in listed_by)
+            message = (
+                f"the profiles {names} list the same image {image_name}; "
+                "selection by image would be ambiguous"
+            )
+            findings.append(Finding("error", None, key, message))
+    for tagged, found in digests.items():
+        if len(found) > 1:
+            message = f"the tag {tagged} maps to more than one digest: {', '.join(found)}"
+            findings.append(Finding("error", None, key, message))
+
+
+def _lint_scope_egress(name: str, scope: ScopeConfig, findings: list[Finding]) -> None:
+    for profile_name, profile in scope.docker.profiles.items():
+        for index, entry in enumerate(profile.egress):
+            if entry.host == "localhost":
+                message = f"{entry} is a loopback address, which the exit never reaches"
+            elif entry.host in _MAC_HOSTS:
+                message = (
+                    f"{entry} reaches the Mac; its address is private, so the exit refuses it "
+                    "unless docker.allowedPrivateCidrs covers it"
+                )
+            else:
+                continue
+            key = f"scopes.{name}.docker.profiles.{profile_name}.egress[{index}]"
+            findings.append(Finding("warning", None, key, message))
 
 
 def lint_main(
