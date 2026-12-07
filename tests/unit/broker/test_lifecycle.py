@@ -38,6 +38,7 @@ from tests.support.brokerfx import (
     running,
     unlock,
     wait_for,
+    write_file,
 )
 from tests.support.sandbox import BIND_BLOCKED, REASON
 
@@ -230,6 +231,49 @@ def test_policy_errors_refuse_start(shortdir: Path) -> None:
     env = make_env(shortdir, company=COMPANY.replace("ceiling: read", "ceiling: nonsense"))
     with pytest.raises(StartError, match="the policy cannot be loaded"):
         build(env.config)
+
+
+DOCKER_CEILING = f"""\
+docker:
+  registries: [docker.io]
+  maxContainers: 2
+  memory: 1GiB
+  cpus: 1
+  forwarderImage: python@sha256:{"0" * 64}
+"""
+
+DOCKER_USER = f"""\
+docker:
+  daemon: ~/docker.sock
+scopes:
+  shop:
+    paths: [~/shop]
+    docker:
+      profiles:
+        app:
+          images: [alpine@sha256:{"1" * 64}]
+          egress: ["echo-prod.example.net:7001"]
+"""
+
+
+async def test_egress_to_a_target_host_refuses_start(shortdir: Path) -> None:
+    env = make_env(shortdir, company=COMPANY + DOCKER_CEILING)
+    write_file(env.policy_dir / "51-docker.yaml", DOCKER_USER)
+    broker = build(env.config)
+    with pytest.raises(StartError, match="the policy cannot be loaded") as info:
+        await broker.start()
+    assert "scopes.shop.docker.profiles.app.egress" in str(info.value)
+    assert not env.agent_socket.exists()
+
+
+async def test_egress_to_targets_may_be_allowed(shortdir: Path) -> None:
+    company = COMPANY + DOCKER_CEILING + "  egressToTargets: true\n"
+    env = make_env(shortdir, company=company)
+    write_file(env.policy_dir / "51-docker.yaml", DOCKER_USER)
+    async with running(env) as broker:
+        docker = broker.policy.docker
+        assert docker is not None
+        assert docker.daemon == env.config.user_home / "docker.sock"
 
 
 def test_without_dev_the_company_file_must_be_root_owned(shortdir: Path) -> None:

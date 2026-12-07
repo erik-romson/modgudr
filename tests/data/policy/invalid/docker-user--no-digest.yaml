@@ -1,0 +1,9 @@
+docker:
+  daemon: ~/.docker/run/docker.sock
+scopes:
+  shop:
+    paths: [~/projects/shop]
+    docker:
+      profiles:
+        db:
+          images: [docker.io/gvenzl/oracle-free:23-slim]

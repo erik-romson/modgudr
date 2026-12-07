@@ -1,0 +1,20 @@
+docker:
+  daemon: ~/.docker/run/docker.sock
+  registries:
+    registry.example.com: {username: ci-reader, secret: "file:registry-reader"}
+scopes:
+  shop:
+    paths: [~/projects/shop]
+    docker:
+      profiles:
+        oracle:
+          images: [docker.io/gvenzl/oracle-free:23-slim@sha256:9202af6ce925b26ae6b25adfff0b2705147e195fa38dd58ae6ecc58ed263751f]
+          memory: 3GiB
+        phone:
+          images:
+            - registry.example.com/team/server:1.4@sha256:b3eacd33433b31b5252351032c9b3e7a2e7aa7738d5decdf0dd6c62680853c06
+            - registry.example.com/team/relay:2@sha256:682fbae20f3428bcec4c117c57bea18d438c4758d972909b41dbe22884e0d6b8
+          egress: ["api.example.com:443"]
+          ports: [8080, 9443]
+          publish: loopback
+          sealed: false

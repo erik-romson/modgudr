@@ -64,6 +64,7 @@ from ..spi import (
 )
 from .agent_session import AgentSessions, System, native_system
 from .audit import AuditUnavailable, AuditWriter, new_audit_id
+from .docker.model import check_profile
 from .engine.decide import Scope, decide, scope_for
 from .harden import NOT_APPLIED, Hardening
 from .limits import Limits, Slots, defaults_limits, effective_limits
@@ -260,12 +261,13 @@ def build(config: BrokerConfig) -> Broker:
     except PluginError as exc:
         raise StartError(str(exc)) from exc
     try:
-        if config.policy_fstat is not None:
-            policy = load_policy(
-                config.policy_dir, registry, dev=config.dev, fstat=config.policy_fstat
-            )
-        else:
-            policy = load_policy(config.policy_dir, registry, dev=config.dev)
+        policy = load_policy(
+            config.policy_dir,
+            registry,
+            dev=config.dev,
+            fstat=config.policy_fstat or os.fstat,
+            user_home=config.user_home,
+        )
     except PolicyError as exc:
         raise StartError(f"the policy cannot be loaded:\n{exc}") from exc
     scheme = policy.company.store.default
@@ -455,6 +457,7 @@ class Broker:
                 {n: (t.config.type, t.destinations) for n, t in self.targets.items()}
             ),
         )
+        self._check_docker_profiles(self._facts.deny_hosts)
         self._recheck_isolation()
         self.audit.set_stamp(isolation=self._isolation.label)
         # BOUND: the lock first, then both sockets.
@@ -473,6 +476,20 @@ class Broker:
         for server in self._servers:
             await server.start_serving()
         self._watchdog = asyncio.get_running_loop().create_task(self._watch())
+
+    def _check_docker_profiles(self, target_hosts: tuple[str, ...]) -> None:
+        """The scope profiles against the targets' hosts, which only opened targets know."""
+        docker = self.policy.docker
+        if docker is None:
+            return
+        problems = [
+            f"scopes.{scope_name}.docker.profiles.{profile_name}.{refusal}"
+            for scope_name, scope in docker.scopes.items()
+            for profile_name, profile in scope.docker.profiles.items()
+            for refusal in check_profile(profile, docker.ceiling, target_hosts)
+        ]
+        if problems:
+            raise StartError("the policy cannot be loaded:\n" + "\n".join(problems))
 
     def _make_store(self, home: Path) -> SecretStore:
         settings = self.policy.company.store.stores.get(self.store_scheme, {})

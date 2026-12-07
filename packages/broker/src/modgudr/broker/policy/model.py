@@ -1,7 +1,8 @@
 """Policy models (M10): pydantic 2, `extra="forbid"`, `frozen=True`.
 
-The company file holds `store`, `defaults`, `guard` and `environments`; a targets file holds
-`targets`. The core validates the common target keys; the connector's `config_model` validates the
+The company file holds `store`, `defaults`, `guard`, `environments` and `docker`; a targets file
+holds `targets`, `docker` and `scopes` (the `docker:` models are in `..docker.model`). The core
+validates the common target keys; the connector's `config_model` validates the
 rest (see `build_target`).
 """
 
@@ -62,8 +63,8 @@ RESERVED_NAMES = frozenset(
     }
 )
 
-COMPANY_KEYS = frozenset({"store", "defaults", "guard", "environments"})
-TARGETS_KEYS = frozenset({"targets"})
+COMPANY_KEYS = frozenset({"store", "defaults", "guard", "environments", "docker"})
+TARGETS_KEYS = frozenset({"targets", "docker", "scopes"})
 
 #: The risk classes a rule may name. The order is the ceiling order for the first four.
 CEILINGS = ("read", "write", "destructive", "admin")
@@ -220,6 +221,8 @@ class CompanyFile(_Model):
     defaults: Defaults
     guard: Guard = Field(default_factory=Guard)
     environments: dict[Name, EnvironmentConfig]
+    #: Validated by the loader as `docker.model.DockerCeiling`, which builds on this module.
+    docker: object = None
 
 
 class Credential(_Model):

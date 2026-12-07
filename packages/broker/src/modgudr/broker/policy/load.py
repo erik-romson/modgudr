@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import pwd
 import re
 import stat
 from collections.abc import Callable, Mapping
@@ -12,8 +13,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, cast
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
+from ..docker.model import (
+    DockerCeiling,
+    DockerPolicy,
+    RegistryCredential,
+    ScopeConfig,
+    UserDocker,
+    check_profile,
+)
 from .model import (
     COMPANY_KEYS,
     LATER_SLICE_KEYS,
@@ -21,6 +30,7 @@ from .model import (
     TARGETS_KEYS,
     CompanyFile,
     EnvironmentConfig,
+    Name,
     TargetConfig,
     TargetKeyError,
     build_target,
@@ -31,6 +41,9 @@ from .yaml_strict import StrictYamlError, load_strict
 
 COMPANY_FILE = "00-company.yaml"
 _TARGETS_FILE_RE = re.compile(r"5\d-.+\.yaml")
+#: Mappings whose keys are names the user chose, not policy keys.
+_NAMED_RE = re.compile(r"targets|environments|scopes|scopes\.[^.]+\.docker\.profiles")
+_NAME = TypeAdapter[str](Name)
 
 
 class StatLike(Protocol):
@@ -83,6 +96,8 @@ class Policy:
     files: tuple[PolicyFile, ...]
     #: Environment names and aliases to the canonical environment name.
     env_names: Mapping[str, str] = field(default_factory=dict[str, str])
+    #: None when the company file has no `docker:`.
+    docker: DockerPolicy | None = None
 
     @property
     def default_env(self) -> str:
@@ -127,7 +142,8 @@ def check_file_stat(name: str, st: StatLike, *, company: bool, dev: bool, uid: i
 
 
 def _walk_later_slice(data: object, path: str) -> list[Problem]:
-    """Find later-slice keys at any depth. Target and environment names are not keys to check."""
+    """Find later-slice keys at any depth. The names of targets, environments, scopes and profiles
+    are not keys to check."""
     out: list[Problem] = []
     if isinstance(data, Mapping):
         for key, value in cast("Mapping[object, object]", data).items():
@@ -136,7 +152,7 @@ def _walk_later_slice(data: object, path: str) -> list[Problem]:
                 out.append(Problem(None, child, NOT_SUPPORTED))
             elif key == "mode" and value == "unattended":
                 out.append(Problem(None, child, f"mode 'unattended' is {NOT_SUPPORTED}"))
-            elif path == "" and key in ("targets", "environments") and isinstance(value, Mapping):
+            elif _NAMED_RE.fullmatch(child) and isinstance(value, Mapping):
                 for name, item in cast("Mapping[object, object]", value).items():
                     out.extend(_walk_later_slice(item, f"{child}.{name}"))
             else:
@@ -156,6 +172,21 @@ class _Loaded:
     )
     files: list[PolicyFile] = field(default_factory=list[PolicyFile])
     problems: list[Problem] = field(default_factory=list[Problem])
+    #: Whether the company file has `docker:`, even one that failed validation.
+    docker_enabled: bool = False
+    ceiling: DockerCeiling | None = None
+    #: (file, key) of every `docker:` and `scopes:` in a 5x file.
+    docker_uses: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    #: (file, `docker.daemon` as written)
+    daemon: tuple[str, str] | None = None
+    #: registry -> (file, entry)
+    registries: dict[str, tuple[str, RegistryCredential]] = field(
+        default_factory=dict[str, tuple[str, RegistryCredential]]
+    )
+    #: name -> (file, scope)
+    scopes: dict[str, tuple[str, ScopeConfig]] = field(
+        default_factory=dict[str, tuple[str, ScopeConfig]]
+    )
 
 
 def load_policy(
@@ -165,8 +196,12 @@ def load_policy(
     dev: bool = False,
     uid: int | None = None,
     fstat: Fstat = os.fstat,
+    user_home: Path | None = None,
 ) -> Policy:
-    """Load and validate the policy directory. Raises PolicyError naming file and key."""
+    """Load and validate the policy directory. Raises PolicyError naming file and key.
+
+    `~` in the `docker:` paths is `user_home`, by default the user's `pwd` home.
+    """
     me = os.getuid() if uid is None else uid
     if not policy_dir.is_dir():
         raise PolicyError([Problem(None, "", f"policy directory {policy_dir} does not exist")])
@@ -199,8 +234,9 @@ def load_policy(
         if is_company:
             _load_company(loaded, name, data)
         else:
-            _load_targets(loaded, name, data, connectors)
-    return _finish(loaded)
+            _load_user_file(loaded, name, data, connectors)
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir) if user_home is None else user_home
+    return _finish(loaded, home)
 
 
 def _read_policy_file(
@@ -280,9 +316,25 @@ def _load_company(loaded: _Loaded, name: str, data: object) -> None:
         return
     if not walk:
         loaded.company = company
+    if "docker" in mapping:
+        loaded.docker_enabled = True
+        try:
+            loaded.ceiling = DockerCeiling.model_validate(mapping["docker"])
+        except ValidationError as exc:
+            _validation_problems(loaded, name, exc, "docker", {p.key for p in walk})
 
 
-def _load_targets(
+def _validation_problems(
+    loaded: _Loaded, name: str, exc: ValidationError, prefix: str, reported: set[str]
+) -> None:
+    loaded.problems.extend(
+        Problem(name, key, message)
+        for key, message in format_validation_error(exc, prefix)
+        if key not in reported
+    )
+
+
+def _load_user_file(
     loaded: _Loaded, name: str, data: object, connectors: Mapping[str, ConnectorPolicy]
 ) -> None:
     mapping = _top_level(loaded, name, data, TARGETS_KEYS, "a targets file")
@@ -291,7 +343,27 @@ def _load_targets(
     walk = _file_problems(name, _walk_later_slice(mapping, ""))
     loaded.problems.extend(walk)
     reported = {p.key for p in walk}
-    targets = mapping.get("targets")
+    if not mapping:
+        loaded.problems.append(
+            Problem(name, "", "needs at least one of 'targets', 'docker' and 'scopes'")
+        )
+    if "targets" in mapping:
+        _load_targets(loaded, name, mapping["targets"], connectors, reported)
+    if "docker" in mapping:
+        loaded.docker_uses.append((name, "docker"))
+        _load_user_docker(loaded, name, mapping["docker"], reported)
+    if "scopes" in mapping:
+        loaded.docker_uses.append((name, "scopes"))
+        _load_scopes(loaded, name, mapping["scopes"], reported)
+
+
+def _load_targets(
+    loaded: _Loaded,
+    name: str,
+    targets: object,
+    connectors: Mapping[str, ConnectorPolicy],
+    reported: set[str],
+) -> None:
     if not isinstance(targets, Mapping):
         loaded.problems.append(Problem(name, "targets", "must be a mapping of target names"))
         return
@@ -318,12 +390,112 @@ def _load_targets(
         loaded.targets[target_name] = (name, target)
 
 
-def _finish(loaded: _Loaded) -> Policy:
+def _load_user_docker(loaded: _Loaded, name: str, data: object, reported: set[str]) -> None:
+    try:
+        section = UserDocker.model_validate(data)
+    except ValidationError as exc:
+        _validation_problems(loaded, name, exc, "docker", reported)
+        return
+    if section.daemon is not None:
+        if loaded.daemon is None:
+            loaded.daemon = (name, section.daemon)
+        else:
+            loaded.problems.append(
+                Problem(name, "docker.daemon", f"is already set in {loaded.daemon[0]}")
+            )
+    for registry, entry in section.registries.items():
+        earlier = loaded.registries.get(registry)
+        if earlier is not None:
+            key = f"docker.registries.{registry}"
+            loaded.problems.append(Problem(name, key, f"is already defined in {earlier[0]}"))
+            continue
+        loaded.registries[registry] = (name, entry)
+
+
+def _load_scopes(loaded: _Loaded, name: str, scopes: object, reported: set[str]) -> None:
+    if not isinstance(scopes, Mapping):
+        loaded.problems.append(Problem(name, "scopes", "must be a mapping of scope names"))
+        return
+    for scope_name, raw in cast("Mapping[object, object]", scopes).items():
+        base = f"scopes.{scope_name}"
+        try:
+            checked = _NAME.validate_python(scope_name)
+        except ValidationError as exc:
+            _validation_problems(loaded, name, exc, base, reported)
+            continue
+        if isinstance(raw, Mapping) and "targets" in raw:
+            loaded.problems.append(Problem(name, f"{base}.targets", NOT_SUPPORTED))
+            items = cast("Mapping[object, object]", raw).items()
+            raw = {key: value for key, value in items if key != "targets"}
+        try:
+            scope = ScopeConfig.model_validate(raw)
+        except ValidationError as exc:
+            _validation_problems(loaded, name, exc, base, reported)
+            continue
+        earlier = loaded.scopes.get(checked)
+        if earlier is not None:
+            loaded.problems.append(Problem(name, base, f"scope is already defined in {earlier[0]}"))
+            continue
+        loaded.scopes[checked] = (name, scope)
+
+
+def _expand_home(path: str, home: Path) -> str:
+    return f"{home}{path[1:]}" if path.startswith("~") else path
+
+
+def _finish_docker(loaded: _Loaded, home: Path) -> DockerPolicy | None:
+    """The cross-file `docker:` rules. None without docker or with problems already recorded."""
+    problems = loaded.problems
+    if not loaded.docker_enabled:
+        problems.extend(
+            Problem(file, key, "the company file does not enable docker")
+            for file, key in loaded.docker_uses
+        )
+        return None
+    if loaded.daemon is None:
+        problems.append(
+            Problem(None, "docker.daemon", "required key is missing: set it in a 5x-*.yaml file")
+        )
+    scopes: dict[str, ScopeConfig] = {}
+    owners: dict[str, str] = {}
+    for scope_name, (file, scope) in loaded.scopes.items():
+        paths = tuple(os.path.realpath(_expand_home(path, home)) for path in scope.paths)
+        for path in paths:
+            owner = owners.setdefault(path, scope_name)
+            if owner != scope_name:
+                problems.append(
+                    Problem(
+                        file,
+                        f"scopes.{scope_name}.paths",
+                        f"{path} is already listed by the scope {owner!r}",
+                    )
+                )
+        scopes[scope_name] = scope.model_copy(update={"paths": paths})
+        if loaded.ceiling is None:
+            continue
+        for profile_name, profile in scope.docker.profiles.items():
+            for refusal in check_profile(profile, loaded.ceiling, None):
+                key, _, message = refusal.partition(": ")
+                where = f"scopes.{scope_name}.docker.profiles.{profile_name}.{key}"
+                problems.append(Problem(file, where, message))
+    if loaded.ceiling is None or loaded.daemon is None:
+        return None
+    return DockerPolicy(
+        ceiling=loaded.ceiling,
+        daemon=Path(_expand_home(loaded.daemon[1], home)),
+        registries={registry: entry for registry, (_, entry) in loaded.registries.items()},
+        scopes=scopes,
+    )
+
+
+def _finish(loaded: _Loaded, home: Path) -> Policy:
     problems = loaded.problems
     company = loaded.company
     env_names: dict[str, str] = {}
     targets = dict(loaded.targets)
+    docker: DockerPolicy | None = None
     if company is not None:
+        docker = _finish_docker(loaded, home)
         env_names = _check_environments(company, problems)
         _check_default_env(company, env_names, problems)
         targets = _canonical_envs(company, env_names, targets, problems)
@@ -335,6 +507,7 @@ def _finish(loaded: _Loaded) -> Policy:
         targets={name: target for name, (_, target) in targets.items()},
         files=tuple(loaded.files),
         env_names=env_names,
+        docker=docker,
     )
 
 

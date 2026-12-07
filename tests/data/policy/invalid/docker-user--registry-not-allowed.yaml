@@ -1,0 +1,9 @@
+docker:
+  daemon: ~/.docker/run/docker.sock
+scopes:
+  shop:
+    paths: [~/projects/shop]
+    docker:
+      profiles:
+        db:
+          images: [quay.io/team/db@sha256:7bdc25d1694ef984782a16f6f1710c1c6bc83ba7a131b515baf532bea021d011]
