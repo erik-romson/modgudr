@@ -62,6 +62,7 @@ from ..spi import (
     UnlockRefused,
     UpstreamFailure,
 )
+from .agent_session import AgentSessions, System, native_system
 from .audit import AuditUnavailable, AuditWriter, new_audit_id
 from .engine.decide import Scope, decide, scope_for
 from .harden import NOT_APPLIED, Hardening
@@ -142,6 +143,8 @@ class BrokerConfig:
     stderr: TextIO | None = None
     #: Test seams: how the peer uid is read; the request-line deadline; the socket watchdog.
     peer_uid: PeerUid | None = None
+    #: How a peer's Claude Code session is found; None means the real system.
+    agent_system: System | None = None
     request_idle_timeout: float = 10.0
     watchdog_interval: float = 5.0
     #: How managed-settings files are stat'ed after opening (tests inject a root owner).
@@ -341,6 +344,8 @@ class Broker:
         self.store_scheme = store_scheme
         self._store_factory = store_factory
         self.uid = os.getuid()
+        #: Which Claude Code session a connection belongs to.
+        self.agent_sessions = AgentSessions(config.agent_system or native_system(), uid=self.uid)
         self.version = broker_version()
         self.limits = defaults_limits(policy.company.defaults)
         self.scrubber = config.scrubber if config.scrubber is not None else Scrubber()

@@ -23,6 +23,11 @@ left is that `modgudr doctor --agent claude` should report when that variable is
 
 ## Know which Claude Code session is calling
 
+The lookup is built for macOS: `packages/broker/src/modgudr/broker/agent_session.py`. It calls the
+Security framework from Python through ctypes, so it needs no Swift helper. What is left is the
+audit record of `agent.sock` calls (step 5 below), `modgudr doctor`, and Linux. The start directory
+is the one the Claude Code process is in when the broker first sees it.
+
 ### What the broker knows today
 
 The broker checks the peer's uid when a client connects (`peer_uid` in
