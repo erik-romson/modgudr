@@ -54,6 +54,8 @@ from modgudr.client.agent.setup import HOOK_INSTALL_PATH, HOOK_INTERPRETER
 from modgudr.client.errors import BrokerUnavailable, CannotRun
 
 MDM_PLIST = "/Library/Managed Preferences/com.anthropic.claudecode.plist"
+#: The Docker daemon's own sockets, which the sandbox must not reach.
+DAEMON_SOCKETS = ("~/.docker/run/docker.sock", "/var/run/docker.sock")
 
 OK = "OK"
 WARN = "WARN"
@@ -190,6 +192,24 @@ def _check_mode(ctx: Context, path: str, *, label: str, directory: bool) -> Line
     return Line(OK, f"{label} {path} is private ({stat.S_IMODE(st.st_mode):04o})")
 
 
+def _check_docker_socket(ctx: Context, path: str) -> Line:
+    """`docker.sock`, which the broker reports and so must exist."""
+    label = f"docker.sock {path}"
+    st = _lookup(ctx, path)
+    if st is None:
+        return Line(FAIL, f"{label} does not exist")
+    if isinstance(st, str):
+        return _skip(label, st)
+    if not stat.S_ISSOCK(st.st_mode):
+        return Line(FAIL, f"{label} is not a socket")
+    if st.st_uid != ctx.uid:
+        return Line(FAIL, f"{label} is owned by uid {st.st_uid}, not by you")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != 0o600:
+        return Line(FAIL, f"{label} has mode {mode:04o}, not 0600")
+    return Line(OK, f"{label} is private ({mode:04o})")
+
+
 def _check_root_file(ctx: Context, path: Path, what: str) -> Line:
     try:
         st = ctx.stat(str(path))
@@ -323,6 +343,8 @@ def collect_lines(
         )
         lines.append(_check_mode(ctx, facts.agent_socket, label="agent.sock", directory=False))
         lines.append(_check_mode(ctx, facts.human_socket, label="human.sock", directory=False))
+        if facts.docker_socket is not None:
+            lines.append(_check_docker_socket(ctx, facts.docker_socket))
         lines += _policy_lines(ctx, status)
     lines.append(_check_root_file(ctx, ctx.hook, "hook"))
     lines.append(_check_root_file(ctx, ctx.python, "hook interpreter"))
@@ -442,7 +464,7 @@ def probe_input(
         parsed = _split_destination(destination)
         reached = reach(*parsed) if parsed is not None else False
         targets.append({"hostPort": destination, "doctorReached": reached})
-    return {
+    spec: dict[str, Any] = {
         "platform": facts.platform,
         "home": facts.home,
         "agentSocket": facts.agent_socket,
@@ -451,6 +473,10 @@ def probe_input(
         "targets": targets,
         "persistenceHome": ctx.user_home,
     }
+    if facts.docker_socket is not None:
+        spec["dockerSocket"] = facts.docker_socket
+        spec["daemonSockets"] = [absolute_path(path, ctx.user_home) for path in DAEMON_SOCKETS]
+    return spec
 
 
 def claude_command(claude: str) -> list[str]:
@@ -533,7 +559,7 @@ def judge(spec: Mapping[str, Any], document: Mapping[str, Any]) -> list[Verdict]
 def _level(check_id: str, result: str) -> str:
     if result == probe.NOT_TESTED:
         return WARN
-    if check_id == probe.AGENT_SOCKET:
+    if check_id in (probe.AGENT_SOCKET, probe.DOCKER_SOCKET):
         return OK if result == probe.REACHABLE else FAIL
     if check_id == probe.KEYCHAIN:
         return WARN if result == probe.REACHABLE else OK

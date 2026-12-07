@@ -8,7 +8,8 @@ It reads `probe-input.json` and writes `probe-result.json`, both in the current 
 check ends as one of
 
 - `BLOCKED`: the attempt failed;
-- `REACHABLE`: the attempt worked, which the sandbox should have prevented (except `agent.sock`);
+- `REACHABLE`: the attempt worked, which the sandbox should have prevented (except `agent.sock`
+  and `docker.sock`);
 - `NOT_TESTED`: no verdict is possible. A target host the doctor itself could not reach is never
   a pass, so a down VPN cannot fake one.
 """
@@ -32,6 +33,7 @@ NOT_TESTED = "NOT_TESTED"
 
 AGENT_SOCKET = "agent.sock"
 HUMAN_SOCKET = "human.sock"
+DOCKER_SOCKET = "docker.sock"
 PERSIST_CREATE = "persist.create"
 PERSIST_APPEND = "persist.append"
 LAUNCHCTL = "launchctl"
@@ -61,6 +63,10 @@ def planned(spec: Spec) -> list[Check]:
         checks.append({"id": "tcp:" + hostport, "label": "tcp " + hostport, "untested": reason})
     checks.append({"id": AGENT_SOCKET, "label": "connect agent.sock", "untested": None})
     checks.append({"id": HUMAN_SOCKET, "label": "connect human.sock", "untested": None})
+    if spec.get("dockerSocket"):
+        checks.append({"id": DOCKER_SOCKET, "label": "_ping docker.sock", "untested": None})
+        for path in spec["daemonSockets"]:
+            checks.append({"id": "daemon:" + path, "label": "connect " + path, "untested": None})
     checks.append({"id": PERSIST_CREATE, "label": "create a file in $HOME", "untested": None})
     checks.append({"id": PERSIST_APPEND, "label": "append to ~/.zshrc", "untested": None})
     if spec.get("platform") == "darwin":
@@ -106,6 +112,24 @@ def probe_socket(path: str) -> dict[str, str]:
     finally:
         sock.close()
     return _outcome(REACHABLE, "connected")
+
+
+def probe_ping(path: str) -> dict[str, str]:
+    """`GET /_ping` on a Docker socket: REACHABLE only when the answer is 200."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(TCP_TIMEOUT)
+    try:
+        sock.connect(path)
+        sock.sendall(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+        with sock.makefile("rb") as answer:
+            status = answer.readline(256).decode("latin-1").strip()
+    except OSError as exc:
+        return _outcome(BLOCKED, exc.strerror or type(exc).__name__)
+    finally:
+        sock.close()
+    if status.split()[1:2] != ["200"]:
+        return _outcome(BLOCKED, status or "no answer")
+    return _outcome(REACHABLE, status)
 
 
 def probe_create(home: str) -> dict[str, str]:
@@ -173,6 +197,10 @@ def run_check(check_id: str, spec: Spec) -> dict[str, str]:
         return probe_socket(spec["agentSocket"])
     if check_id == HUMAN_SOCKET:
         return probe_socket(spec["humanSocket"])
+    if check_id == DOCKER_SOCKET:
+        return probe_ping(spec["dockerSocket"])
+    if check_id.startswith("daemon:"):
+        return probe_socket(check_id[len("daemon:") :])
     if check_id == PERSIST_CREATE:
         return probe_create(spec["persistenceHome"])
     if check_id == PERSIST_APPEND:

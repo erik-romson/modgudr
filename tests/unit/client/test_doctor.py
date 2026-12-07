@@ -6,11 +6,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from modgudr.client.agent import probe
 from modgudr.client.agent.doctor import (
     FAIL,
     INFO,
@@ -20,6 +23,8 @@ from modgudr.client.agent.doctor import (
     Context,
     Line,
     collect_lines,
+    judge,
+    probe_input,
     run_doctor,
 )
 from modgudr.client.agent.isolation import Facts, required_settings
@@ -369,3 +374,68 @@ def test_nothing_skipped_keeps_the_summary_unchanged(world: World) -> None:
     out = io.StringIO()
     run_doctor(world.context(), status_fn=world.status, out=out)
     assert "skipped" not in out.getvalue()
+
+
+def _with_docker(world: World) -> Path:
+    path = world.root / "docker.sock"
+    world.facts = replace(world.facts, docker_socket=str(path))
+    return path
+
+
+def test_a_private_docker_sock_is_ok_and_another_mode_fails(world: World) -> None:
+    path = _with_docker(world)
+    world.install()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(str(path))
+        path.chmod(0o600)
+        lines, none = collect_lines(world.context(), world.status())
+        assert not none
+        assert f"docker.sock {path} is private (0600)" in texts(lines, OK)
+        path.chmod(0o644)
+        lines, _ = collect_lines(world.context(), world.status())
+        assert f"docker.sock {path} has mode 0644, not 0600" in texts(lines, FAIL)
+        path.chmod(0o600)
+        lines, _ = collect_lines(world.context(uid=os.getuid() + 1), world.status())
+        assert any(t.startswith(f"docker.sock {path} is owned by") for t in texts(lines, FAIL))
+
+
+def test_a_missing_docker_sock_or_another_file_fails(world: World) -> None:
+    path = _with_docker(world)
+    lines, _ = collect_lines(world.context(), world.status())
+    assert f"docker.sock {path} does not exist" in texts(lines, FAIL)
+    path.write_text("")
+    path.chmod(0o600)
+    lines, _ = collect_lines(world.context(), world.status())
+    assert f"docker.sock {path} is not a socket" in texts(lines, FAIL)
+
+
+def test_without_the_docker_front_there_is_no_docker_line(world: World) -> None:
+    lines, _ = collect_lines(world.context(), world.status())
+    assert not [line for line in lines if "docker.sock" in line.text]
+    spec = probe_input(world.context(), world.facts, [], lambda _h, _p: False)
+    assert "dockerSocket" not in spec and "daemonSockets" not in spec
+
+
+@pytest.mark.parametrize(
+    ("docker", "daemon", "expected"),
+    [
+        (probe.REACHABLE, probe.BLOCKED, [OK, OK, OK]),
+        (probe.BLOCKED, probe.REACHABLE, [FAIL, FAIL, FAIL]),
+    ],
+)
+def test_the_probe_verdicts_on_the_docker_sockets(
+    world: World, docker: str, daemon: str, expected: list[str]
+) -> None:
+    path = _with_docker(world)
+    spec = probe_input(world.context(), world.facts, [], lambda _h, _p: False)
+    assert spec["dockerSocket"] == str(path)
+    daemons = [f"{world.user}/.docker/run/docker.sock", "/var/run/docker.sock"]
+    assert spec["daemonSockets"] == daemons
+    planned = [check["id"] for check in probe.planned(spec)]
+    results = {check_id: probe.NOT_TESTED for check_id in planned}
+    results[probe.DOCKER_SOCKET] = docker
+    results.update({check_id: daemon for check_id in planned if check_id.startswith("daemon:")})
+    checks = [{"id": check_id, "result": result} for check_id, result in results.items()]
+    labels = ["_ping docker.sock", *(f"connect {p}" for p in daemons)]
+    verdicts = {v.label: v.level for v in judge(spec, {"checks": checks})}
+    assert [verdicts[label] for label in labels] == expected

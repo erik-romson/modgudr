@@ -99,6 +99,8 @@ _PERSISTENCE_PATHS: tuple[tuple[str, bool], ...] = (
 #: The repository's own `.claude/` (a relative rule, kept as written) and the broker's venv.
 REPO_CLAUDE = ".claude/**"
 UV_SHARE = "~/.local/share/uv/**"
+#: Every project's `.modgudr/` (a glob, which the sandbox honours on macOS), with a Docker front.
+PROJECT_MODGUDR = "**/.modgudr/**"
 
 #: The §4.9 text, on stderr of `status`, `targets` and `doctor` when isolation is `none`.
 L0_WARNING = (
@@ -254,7 +256,16 @@ def persistence_paths(facts: Facts, user_home: str) -> tuple[str, ...]:
     out.append(_home_entry(facts, user_home).rstrip("/") + "/**")
     out.append(REPO_CLAUDE)
     out.append(UV_SHARE)
+    if darwin and facts.docker_socket is not None:
+        out.append(PROJECT_MODGUDR)
     return tuple(out)
+
+
+def _unix_sockets(facts: Facts) -> list[str]:
+    """What macOS `allowUnixSockets` must list, in this order."""
+    if facts.docker_socket is None:
+        return [facts.agent_socket]
+    return [facts.agent_socket, facts.docker_socket]
 
 
 def _read_rule(path: str, is_dir: bool) -> str:
@@ -297,7 +308,7 @@ def required_settings(facts: Facts, *, user_home: str) -> dict[str, object]:
         "allowLocalBinding": False,
     }
     if darwin:
-        network["allowUnixSockets"] = [facts.agent_socket]
+        network["allowUnixSockets"] = _unix_sockets(facts)
         network["allowAllUnixSockets"] = False
     else:
         network["allowAllUnixSockets"] = True
@@ -310,7 +321,15 @@ def required_settings(facts: Facts, *, user_home: str) -> dict[str, object]:
         "blockWritesOutsideWorkingDirectories": True,
         "deny": deny,
     }
-    return {"sandbox": sandbox, "permissions": permissions}
+    settings: dict[str, object] = {"sandbox": sandbox, "permissions": permissions}
+    if darwin and facts.docker_socket is not None:
+        # A convenience for Docker clients, not a boundary: `check_settings` does not require it.
+        settings["env"] = {
+            "DOCKER_HOST": f"unix://{facts.docker_socket}",
+            # Testcontainers reads this one from the environment only.
+            "TESTCONTAINERS_RYUK_DISABLED": "true",
+        }
+    return settings
 
 
 # --- merging and loading -------------------------------------------------------------------------
@@ -691,9 +710,10 @@ def check_settings(settings: Mapping[str, object], facts: Facts, *, user_home: s
         value = _get(settings, "sandbox.network.allowUnixSockets")
         found = _found(value)
         listed = cast("list[object]", value) if isinstance(value, list) else None
-        if listed != [facts.agent_socket]:
+        wanted = _unix_sockets(facts)
+        if listed != wanted:
             reasons.append(
-                f"sandbox.network.allowUnixSockets must list exactly {facts.agent_socket} "
+                f"sandbox.network.allowUnixSockets must list exactly {', '.join(wanted)} "
                 f"(found {found})"
             )
         for written in covering_socket_entries(settings, facts.human_socket, user_home=user_home):

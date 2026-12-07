@@ -20,7 +20,13 @@ import pytest
 
 from modgudr.client import cli
 from modgudr.client.agent import hook, setup
-from modgudr.client.agent.isolation import KUBECTL_DENY_HOSTS, Facts, Isolation, detect
+from modgudr.client.agent.isolation import (
+    KUBECTL_DENY_HOSTS,
+    Facts,
+    Isolation,
+    check_settings,
+    detect,
+)
 from modgudr.client.agent.setup import (
     DEFAULT_ALLOWED_DOMAINS,
     DROPIN_DIR,
@@ -679,3 +685,30 @@ def test_the_installed_dropin_is_never_under_the_system_path_in_tests(
 
 def test_the_real_installed_path_is_the_install_target() -> None:
     assert setup.install_target("darwin").endswith(f"{DROPIN_DIR}/{DROPIN_FILE}")
+
+
+def test_a_broker_with_the_docker_front_gets_both_sockets_and_the_environment(
+    world: World,
+) -> None:
+    docker = str(world.root / "docker.sock")
+    world.facts = replace(world.facts, docker_socket=docker)
+    with world.broker():
+        text = world.run()
+    doc = world.settings()
+    assert doc["sandbox"]["network"]["allowUnixSockets"] == [world.facts.agent_socket, docker]
+    assert doc["env"] == {
+        "DOCKER_HOST": f"unix://{docker}",
+        "TESTCONTAINERS_RYUK_DISABLED": "true",
+    }
+    assert "Edit(**/.modgudr/**)" in doc["permissions"]["deny"]
+    assert f"  docker socket:  {docker}\n" in text
+    # The facts list fewer hosts than the drop-in denies; extra denies are fine.
+    assert check_settings(doc, world.facts, user_home=world.user_home) == []
+
+
+def test_without_the_docker_front_nothing_names_docker(world: World) -> None:
+    with world.broker():
+        text = world.run()
+    assert "env" not in world.settings()
+    assert "docker socket" not in text
+    assert "**/.modgudr/**" not in world.dropin.read_text()

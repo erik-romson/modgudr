@@ -582,3 +582,69 @@ def test_the_l0_warning_says_modgudr() -> None:
         "WARNING: modgudr runs as your own user and no agent isolation is configured."
     )
     assert len(L0_WARNING.splitlines()) == 4
+
+
+# --- the Docker front -----------------------------------------------------------------------------
+
+GOLDEN = Path(__file__).parents[2] / "data" / "docker" / "required-settings-without-docker.json"
+DOCKER = "/c/run/docker.sock"
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_without_the_docker_fact_the_required_settings_are_unchanged(platform: str) -> None:
+    facts = Facts(
+        platform=platform,
+        home="/home/u/.modgudr",
+        agent_socket="/home/u/run/agent.sock",
+        human_socket="/home/u/.modgudr/run/human.sock",
+        deny_hosts=("db.example.com", "management.azure.com"),
+    )
+    golden = json.loads(GOLDEN.read_text("utf-8"))[platform]
+    # As text, so that the order of keys and entries counts too.
+    assert json.dumps(required_settings(facts, user_home="/home/u")) == json.dumps(golden)
+
+
+def test_the_docker_front_adds_its_socket_deny_rule_and_environment(layout: Layout) -> None:
+    facts = replace(layout.facts, docker_socket=DOCKER)
+    doc = layout.required(facts)
+    network = doc["sandbox"]["network"]
+    assert network["allowUnixSockets"] == [facts.agent_socket, DOCKER]
+    assert network["allowLocalBinding"] is False
+    assert "Edit(**/.modgudr/**)" in doc["permissions"]["deny"]
+    assert doc["env"] == {
+        "DOCKER_HOST": f"unix://{DOCKER}",
+        "TESTCONTAINERS_RYUK_DISABLED": "true",
+    }
+    del doc["env"]  # a convenience, not checked
+    layout.write("50-modgudr.json", doc)
+    result = layout.detect(facts)
+    assert (result.label, result.reasons) == ("managed-settings", ())
+
+
+@pytest.mark.parametrize("listed", ["docker, agent", "agent", "agent, docker, daemon"])
+def test_the_docker_front_needs_exactly_both_sockets_in_order(layout: Layout, listed: str) -> None:
+    facts = replace(layout.facts, docker_socket=DOCKER)
+    sockets = {
+        "agent": facts.agent_socket,
+        "docker": DOCKER,
+        "daemon": "~/.docker/run/docker.sock",
+    }
+    doc = layout.required(facts)
+    doc["sandbox"]["network"]["allowUnixSockets"] = [sockets[n] for n in listed.split(", ")]
+    layout.write("50-modgudr.json", doc)
+    result = layout.detect(facts)
+    assert result.label == "none"
+    (reason,) = result.reasons
+    assert reason.startswith(
+        f"sandbox.network.allowUnixSockets must list exactly {facts.agent_socket}, {DOCKER} "
+    )
+
+
+def test_the_docker_front_needs_the_project_deny_rule(layout: Layout) -> None:
+    facts = replace(layout.facts, docker_socket=DOCKER)
+    doc = layout.required(facts)
+    doc["permissions"]["deny"].remove("Edit(**/.modgudr/**)")
+    layout.write("50-modgudr.json", doc)
+    assert layout.detect(facts).reasons == (
+        "permissions.deny must hold an Edit(...) rule covering **/.modgudr/**",
+    )

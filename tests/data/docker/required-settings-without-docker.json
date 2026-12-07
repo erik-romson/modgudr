@@ -1,0 +1,306 @@
+{
+  "darwin": {
+    "sandbox": {
+      "enabled": true,
+      "failIfUnavailable": true,
+      "allowUnsandboxedCommands": false,
+      "enableWeakerNestedSandbox": false,
+      "enableWeakerNetworkIsolation": false,
+      "allowAppleEvents": false,
+      "credentials": {
+        "files": [
+          {
+            "path": "~/.azure",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.kube",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.pgpass",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.netrc",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.config/gh",
+            "mode": "deny"
+          },
+          {
+            "path": "~/Library/DBeaverData",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.sqldeveloper",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.ssh",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.docker/config.json",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.git-credentials",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.modgudr",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.config/bws",
+            "mode": "deny"
+          }
+        ],
+        "envVars": [
+          {
+            "name": "PGPASSWORD",
+            "mode": "deny"
+          },
+          {
+            "name": "GH_TOKEN",
+            "mode": "deny"
+          },
+          {
+            "name": "GITHUB_TOKEN",
+            "mode": "deny"
+          },
+          {
+            "name": "JIRA_API_TOKEN",
+            "mode": "deny"
+          },
+          {
+            "name": "SNOWFLAKE_PASSWORD",
+            "mode": "deny"
+          },
+          {
+            "name": "SNOWFLAKE_PRIVATE_KEY",
+            "mode": "deny"
+          },
+          {
+            "name": "AZURE_CLIENT_SECRET",
+            "mode": "deny"
+          },
+          {
+            "name": "BW_SESSION",
+            "mode": "deny"
+          },
+          {
+            "name": "BWS_ACCESS_TOKEN",
+            "mode": "deny"
+          }
+        ]
+      },
+      "filesystem": {
+        "allowManagedReadPathsOnly": true
+      },
+      "network": {
+        "deniedDomains": [
+          "db.example.com",
+          "management.azure.com"
+        ],
+        "allowManagedDomainsOnly": true,
+        "strictAllowlist": true,
+        "allowLocalBinding": false,
+        "allowUnixSockets": [
+          "/home/u/run/agent.sock"
+        ],
+        "allowAllUnixSockets": false
+      }
+    },
+    "permissions": {
+      "disableBypassPermissionsMode": "disable",
+      "blockWritesOutsideWorkingDirectories": true,
+      "deny": [
+        "Read(~/.azure/**)",
+        "Read(~/.kube/**)",
+        "Read(~/.pgpass)",
+        "Read(~/.netrc)",
+        "Read(~/.config/gh/**)",
+        "Read(~/Library/DBeaverData/**)",
+        "Read(~/.sqldeveloper/**)",
+        "Read(~/.ssh/**)",
+        "Read(~/.docker/config.json)",
+        "Read(~/.git-credentials)",
+        "Read(~/.modgudr/**)",
+        "Read(~/.config/bws/**)",
+        "Edit(~/.zshrc)",
+        "Edit(~/.zprofile)",
+        "Edit(~/.zshenv)",
+        "Edit(~/.bashrc)",
+        "Edit(~/.bash_profile)",
+        "Edit(~/.profile)",
+        "Edit(~/bin/**)",
+        "Edit(~/.local/bin/**)",
+        "Edit(~/Library/LaunchAgents/**)",
+        "Edit(~/.config/systemd/user/**)",
+        "Edit(~/.claude/**)",
+        "Edit(~/.srt-settings.json)",
+        "Edit(~/.ssh/**)",
+        "Edit(~/.gitconfig)",
+        "Edit(~/.config/git/**)",
+        "Edit(~/.gradle/**)",
+        "Edit(~/.m2/**)",
+        "Edit(~/.mavenrc)",
+        "Edit(~/.modgudr/**)",
+        "Edit(.claude/**)",
+        "Edit(~/.local/share/uv/**)",
+        "WebFetch(domain:db.example.com)",
+        "WebFetch(domain:management.azure.com)"
+      ]
+    }
+  },
+  "linux": {
+    "sandbox": {
+      "enabled": true,
+      "failIfUnavailable": true,
+      "allowUnsandboxedCommands": false,
+      "enableWeakerNestedSandbox": false,
+      "enableWeakerNetworkIsolation": false,
+      "credentials": {
+        "files": [
+          {
+            "path": "~/.azure",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.kube",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.pgpass",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.netrc",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.config/gh",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.sqldeveloper",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.ssh",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.docker/config.json",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.git-credentials",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.modgudr",
+            "mode": "deny"
+          },
+          {
+            "path": "~/.config/bws",
+            "mode": "deny"
+          }
+        ],
+        "envVars": [
+          {
+            "name": "PGPASSWORD",
+            "mode": "deny"
+          },
+          {
+            "name": "GH_TOKEN",
+            "mode": "deny"
+          },
+          {
+            "name": "GITHUB_TOKEN",
+            "mode": "deny"
+          },
+          {
+            "name": "JIRA_API_TOKEN",
+            "mode": "deny"
+          },
+          {
+            "name": "SNOWFLAKE_PASSWORD",
+            "mode": "deny"
+          },
+          {
+            "name": "SNOWFLAKE_PRIVATE_KEY",
+            "mode": "deny"
+          },
+          {
+            "name": "AZURE_CLIENT_SECRET",
+            "mode": "deny"
+          },
+          {
+            "name": "BW_SESSION",
+            "mode": "deny"
+          },
+          {
+            "name": "BWS_ACCESS_TOKEN",
+            "mode": "deny"
+          }
+        ]
+      },
+      "filesystem": {
+        "allowManagedReadPathsOnly": true
+      },
+      "network": {
+        "deniedDomains": [
+          "db.example.com",
+          "management.azure.com"
+        ],
+        "allowManagedDomainsOnly": true,
+        "strictAllowlist": true,
+        "allowLocalBinding": false,
+        "allowAllUnixSockets": true
+      }
+    },
+    "permissions": {
+      "disableBypassPermissionsMode": "disable",
+      "blockWritesOutsideWorkingDirectories": true,
+      "deny": [
+        "Read(~/.azure/**)",
+        "Read(~/.kube/**)",
+        "Read(~/.pgpass)",
+        "Read(~/.netrc)",
+        "Read(~/.config/gh/**)",
+        "Read(~/.sqldeveloper/**)",
+        "Read(~/.ssh/**)",
+        "Read(~/.docker/config.json)",
+        "Read(~/.git-credentials)",
+        "Read(~/.modgudr/**)",
+        "Read(~/.config/bws/**)",
+        "Edit(~/.zshrc)",
+        "Edit(~/.zprofile)",
+        "Edit(~/.zshenv)",
+        "Edit(~/.bashrc)",
+        "Edit(~/.bash_profile)",
+        "Edit(~/.profile)",
+        "Edit(~/bin/**)",
+        "Edit(~/.local/bin/**)",
+        "Edit(~/.config/systemd/user/**)",
+        "Edit(~/.claude/**)",
+        "Edit(~/.srt-settings.json)",
+        "Edit(~/.ssh/**)",
+        "Edit(~/.gitconfig)",
+        "Edit(~/.config/git/**)",
+        "Edit(~/.gradle/**)",
+        "Edit(~/.m2/**)",
+        "Edit(~/.mavenrc)",
+        "Edit(~/.modgudr/**)",
+        "Edit(.claude/**)",
+        "Edit(~/.local/share/uv/**)",
+        "WebFetch(domain:db.example.com)",
+        "WebFetch(domain:management.azure.com)"
+      ]
+    }
+  }
+}

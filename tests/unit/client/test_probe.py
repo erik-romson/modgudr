@@ -8,10 +8,13 @@ import json
 import socket
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from modgudr.client.agent import probe
 
@@ -127,3 +130,57 @@ def test_main_reads_the_input_and_writes_the_result(shortdir: Path) -> None:
     assert done.returncode == 0, done.stderr
     document = json.loads((work / probe.RESULT_FILE).read_text())
     assert {c["id"] for c in document["checks"]} >= {probe.AGENT_SOCKET, probe.HUMAN_SOCKET}
+
+
+@contextmanager
+def answering(path: Path, status: str) -> Iterator[list[bytes]]:
+    """A socket that answers one request with `status`; yields the requests it got."""
+    got: list[bytes] = []
+    with listening(path) as server:
+        server.settimeout(5)
+
+        def serve() -> None:
+            conn, _ = server.accept()
+            with conn:
+                got.append(conn.recv(4096))
+                conn.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode())
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            yield got
+        finally:
+            thread.join()
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"), [("200 OK", probe.REACHABLE), ("403 Forbidden", probe.BLOCKED)]
+)
+def test_docker_sock_is_reachable_only_when_ping_answers_200(
+    shortdir: Path, status: str, expected: str
+) -> None:
+    path = shortdir / "docker.sock"
+    spec = spec_for(shortdir, dockerSocket=str(path), daemonSockets=[])
+    with answering(path, status) as got:
+        assert results(spec)[probe.DOCKER_SOCKET] == expected
+    assert got[0].startswith(b"GET /_ping HTTP/1.1\r\n")
+
+
+def test_daemon_sockets_are_probed_with_a_connect(shortdir: Path) -> None:
+    open_path = shortdir / "daemon.sock"
+    closed = shortdir / "nowhere.sock"
+    spec = spec_for(
+        shortdir,
+        dockerSocket=str(shortdir / "docker.sock"),
+        daemonSockets=[str(open_path), str(closed)],
+    )
+    with listening(open_path):
+        got = results(spec)
+    assert got[f"daemon:{open_path}"] == probe.REACHABLE
+    assert got[f"daemon:{closed}"] == probe.BLOCKED
+    assert got[probe.DOCKER_SOCKET] == probe.BLOCKED
+
+
+def test_without_a_docker_socket_there_are_no_docker_checks(shortdir: Path) -> None:
+    ids = [c["id"] for c in probe.planned(spec_for(shortdir))]
+    assert not [i for i in ids if i == probe.DOCKER_SOCKET or i.startswith("daemon:")]

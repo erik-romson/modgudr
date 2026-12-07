@@ -150,6 +150,7 @@ def build_settings(
         agent_socket=broker.facts.agent_socket,
         human_socket=broker.facts.human_socket,
         deny_hosts=hosts,
+        docker_socket=broker.facts.docker_socket,
     )
     settings: dict[str, object] = {MARKER_KEY: version}
     settings.update(required_settings(facts, user_home=user_home))
@@ -265,8 +266,10 @@ def install_text(
         f"  MODGUDR_HOME:   {facts.home}",
         f"  agent socket:   {facts.agent_socket}",
         f"  human socket:   {facts.human_socket} (denied to the sandbox)",
-        f"  allowed domains: {', '.join(allow_domains) or 'none'}",
     ]
+    if facts.docker_socket is not None:
+        lines.append(f"  docker socket:  {facts.docker_socket}")
+    lines.append(f"  allowed domains: {', '.join(allow_domains) or 'none'}")
     if installed is None:
         lines.append("    no drop-in installed")
     else:
