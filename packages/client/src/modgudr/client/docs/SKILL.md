@@ -1,6 +1,6 @@
 ---
 name: modgudr
-description: Reach databases and Kubernetes clusters through the modgudr broker, which holds the credentials. Use it for any query, write or kubectl command against a configured target; never ask the user for a password or a token.
+description: Reach databases and Kubernetes clusters through the modgudr broker, which holds the credentials, and run Docker containers through it. Use it for any query, write or kubectl command against a configured target and for any docker command; never ask the user for a password or a token.
 ---
 
 # modgudr
@@ -51,6 +51,29 @@ The target list comes from `modgudr targets` at run time; do not guess names.
 `modgudr <target> kubectl get pods -n app` runs `kubectl` with the arguments as separate words.
 The broker classifies the command; reads are allowed, changes are checked against the policy, and
 some commands are never allowed.
+
+## Docker
+
+Where the developer has enabled it, `DOCKER_HOST` is already set to the broker's `docker.sock`, and
+the `docker` command works for what the developer's profiles allow. Do not change `DOCKER_HOST` and
+do not look for the daemon's own socket.
+
+- **Images come from profiles.** You cannot list them; a project's `.modgudr/docker.yaml` names its
+  own. Ask the developer when you need another image. No `build`, `cp`, `compose`, mounts, volumes
+  by name or networks of your own.
+- **Run scripts with `docker exec -i`**, which also is how files get into a container:
+
+      docker exec -i db psql -U postgres < script.sql
+
+- **Published ports are not reachable from the sandbox.** Do not try to connect to `127.0.0.1`; use
+  `docker exec` and `docker logs`. A test on the developer's phone or machine is theirs to run.
+- **"The project file is not approved" or "is gone"**: the file changed or was removed, and every
+  Docker command is refused until the developer runs `modgudr trust` in the project directory in
+  their own terminal. Ask them to. You cannot, and you cannot edit the file.
+- **Egress** goes only to the profile's `host:port` entries. A host with a private address is
+  refused unless the company policy file allows its range; tell the developer, do not look for
+  another way.
+- Your containers are removed when your session ends.
 
 ## Python scripts
 

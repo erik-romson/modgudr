@@ -370,6 +370,13 @@ def test_targets_describe_actions_explain_and_policy(served: BrokerThread) -> No
     assert lint.returncode == 0
 
 
+def test_agent_docs_say_how_to_use_docker(served: BrokerThread) -> None:
+    done = cli(served.env, "agent-docs", "claude")
+    assert done.returncode == 0
+    assert "docker exec -i" in done.stdout
+    assert "modgudr trust" in done.stdout
+
+
 def test_help_exits_0_and_option_errors_exit_64(served: BrokerThread) -> None:
     env = served.env
     assert cli(env, "--help").returncode == 0

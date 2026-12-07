@@ -14,6 +14,9 @@ against it, and the broker's tests pin it.
 An admin operation sent to `agent.sock` is refused with `unavailable` and audited. A socket path
 longer than 103 bytes is an error.
 
+A broker whose policy has `docker:` also serves [`docker.sock`](#dockersock), which speaks HTTP and
+not the protocol below.
+
 ## One request per connection
 
 The client connects, writes **one** request line, and reads response lines until the broker closes
@@ -155,3 +158,38 @@ environment, write the audit `decision` record, execute, then commit or roll bac
 `completion` record. A denial returns early and costs no slot. Metadata operations (`status`,
 `targets`, `describe`, `explain`, `actions`, `policy-show`, `policy-lint`) work while the store is
 locked and are not audited.
+
+## docker.sock
+
+`docker.sock` sits beside `agent.sock`, mode 0600, and exists only when the policy has `docker:`
+(macOS only). `status` then reports its path as `dockerSocket`. It is **HTTP/1.1 with the Docker
+Engine API**, not JSON lines. Which requests are allowed is in [docker.md](docker.md).
+
+**Connections.** The peer's uid and its Claude Code session are read once, at accept; without both
+every request is 403. A connection may carry several requests and closes after 30 seconds without
+one. Attach and exec start take the connection over with `101` and need `Connection: Upgrade` and
+`Upgrade: tcp`.
+
+**Requests.** A strict subset: a head of at most 16 KiB and 100 headers, and a body of at most
+1 MiB, with `Content-Length` or plain `chunked` framing (no chunk extensions or trailers).
+
+**Versions.** Paths start with `/v1.44/` to `/v1.57/`; only `_ping` and `version` also work without
+a version. The broker reports the lower of 1.57 and the daemon's version. A newer or older version
+is 400.
+
+**Errors** have Docker's body, `{"message": "..."}`:
+
+| Status | Meaning |
+| --- | --- |
+| 400 | a malformed request or an unsupported API version |
+| 403 | refused: the session, the project file, the route, the body or the query |
+| 404 | no such image, or a container or exec instance that is not the session's |
+| 409 | a published host port is in use |
+| 413 | the request body is too large |
+| 502 | the daemon cannot be reached or its answer is not usable |
+| 503 | the audit log cannot be written |
+
+Other statuses are the daemon's own answers, passed on.
+
+**Audit.** Each request gets one `decision`, `denied`, `bad_request` or `failed` record before the
+daemon gets it, and a forwarded request a `completion` record.
