@@ -10,6 +10,8 @@ import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+import yaml
+
 from tests.support.brokerfx import COMPANY, BrokerEnv, make_env, write_file
 
 _DIGEST = "0" * 64
@@ -45,14 +47,17 @@ def make_docker_env(
     daemon: str = "~/docker.sock",
     profiles: Mapping[str, object] = SHARED,
     max_containers: int = 6,
+    ceiling: Mapping[str, object] | None = None,
     **overrides: object,
 ) -> BrokerEnv:
-    """`make_env` with docker enabled; the `scoped` directories get `profiles`.
+    """`make_env` with docker enabled; the `scoped` directories get `profiles`, and `ceiling` goes
+    into the company's `docker:` section.
 
     The platform is `darwin` wherever the tests run: elsewhere the broker refuses to start.
     """
-    company = DOCKER_COMPANY.replace("maxContainers: 6", f"maxContainers: {max_containers}")
-    env = make_env(root, company=company, **{"platform": "darwin", **overrides})
+    company = yaml.safe_load(DOCKER_COMPANY)
+    company["docker"].update({"maxContainers": max_containers, **(ceiling or {})})
+    env = make_env(root, company=yaml.safe_dump(company), **{"platform": "darwin", **overrides})
     user = f"docker:\n  daemon: {json.dumps(daemon)}\n"
     if scoped:
         paths = json.dumps([str(path) for path in scoped])

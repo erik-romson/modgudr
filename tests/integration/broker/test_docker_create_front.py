@@ -45,7 +45,7 @@ def env(shortdir: Path, project: Path, sessions: FakeSessions) -> BrokerEnv:
     return make_docker_env(
         shortdir,
         scoped=[project],
-        profiles={"shared": {"images": [IMAGE], "ports": [8080]}, "cache": {"images": [OTHER]}},
+        profiles={"shared": {"images": [IMAGE]}, "cache": {"images": [OTHER]}},
         max_containers=2,
         docker_sessions=sessions,
         docker_install_id=INSTALL_ID,
@@ -80,11 +80,8 @@ async def test_a_create_makes_the_network_and_the_container(
     env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine
 ) -> None:
     async with running(env):
-        ports = {"80/tcp": [{"HostIp": "", "HostPort": "8080"}]}
         target = f"{CREATE}?name=db&platform=linux%2Farm64"
-        answer = await create(
-            env, target=target, Env=["A=s3cret"], HostConfig={"PortBindings": ports}
-        )
+        answer = await create(env, target=target, Env=["A=s3cret"])
         assert answer.status == 201
         assert json.loads(answer.body) == {"Id": engine.containers[0]["Id"], "Warnings": []}
         await wait_for(lambda: bool(records(env, "completion")))
@@ -108,7 +105,6 @@ async def test_a_create_makes_the_network_and_the_container(
     assert container["NetworkingConfig"]["EndpointsConfig"].keys() == {network["Name"]}
     assert owner.items() <= container["Labels"].items()
     assert container["Env"] == ["A=s3cret"]
-    assert "PortBindings" not in container["HostConfig"]
     request = daemon.requests[-1]
     assert request.first == f"POST {target} HTTP/1.1"
     assert request.header("Content-Type") == "application/json"

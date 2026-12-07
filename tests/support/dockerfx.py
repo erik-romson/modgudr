@@ -211,19 +211,32 @@ class FakeDaemon:
             self.path.unlink(missing_ok=True)
 
 
+#: Asked before a create, with its path and body, and before a start, with START and the container:
+#: the status and the message of the daemon's refusal, or None.
+Refuse = Callable[[str, Mapping[str, Any]], tuple[int, str] | None]
+START = "/start"
+
+
 @dataclass
 class FakeEngine:
     """Networks and containers behind a `FakeDaemon`: list by label, create, inspect by name, id
-    or the start of an id, and `204` for what else is asked of a container."""
+    or the start of an id, start, remove, and `204` for what else is asked of a container. It has
+    every image."""
 
     daemon: FakeDaemon
     networks: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     containers: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     #: The error the daemon answers a create with, by path: the status and the message.
     errors: dict[str, tuple[int, str]] = field(default_factory=dict[str, tuple[int, str]])
+    refuse: Refuse | None = None
+    #: What `add` put there. A removal leaves it, so that a test can ask again.
+    _added: set[str] = field(default_factory=set[str])
+    #: How many ids and host ports were given out.
+    _ids: int = 0
+    _ports: int = 0
 
     def __post_init__(self) -> None:
-        self.daemon.otherwise = self._container
+        self.daemon.otherwise = self._other
         self.daemon.on("GET", "/networks", self._list(self.networks))
         self.daemon.on("GET", "/containers/json", self._list(self.containers))
         self.daemon.on("POST", "/networks/create", self._create("/networks/create", self.networks))
@@ -232,13 +245,23 @@ class FakeEngine:
         )
 
     def add(self, container_id: str, name: str, labels: Mapping[str, str]) -> None:
+        self._added.add(container_id)
         self.containers.append({"Id": container_id, "Name": f"/{name}", "Labels": dict(labels)})
 
-    def _container(self, method: str, path: str) -> Handler | None:
-        parts = path.split("/")[1:]
-        if len(parts) < 2 or parts[0] != "containers":
-            return None
-        ref = parts[1]
+    def with_role(self, role: str) -> list[dict[str, Any]]:
+        """The containers whose `modgudr.role` is `role`."""
+        return [c for c in self.containers if c["Labels"].get("modgudr.role") == role]
+
+    def _other(self, method: str, path: str) -> Handler | None:
+        family, _, rest = path[1:].partition("/")
+        if family == "images" and method == "GET":
+            return self.daemon.answer({"Id": "sha256:" + "0" * 64})
+        if family == "networks" and method == "DELETE":
+            self.networks[:] = [network for network in self.networks if network["Id"] != rest]
+            return self.daemon.answer(b"", 204)
+        return self._container(method, *rest.split("/")) if family == "containers" else None
+
+    def _container(self, method: str, ref: str, *action: str) -> Handler | None:
         found = [c for c in self.containers if ref in (c["Id"], c.get("Name", "")[1:])]
         found = found or [c for c in self.containers if c["Id"].startswith(ref)]
         if len(found) > 1:
@@ -246,11 +269,40 @@ class FakeEngine:
             return self.daemon.answer({"message": message}, 400)
         if not found:
             return self.daemon.answer({"message": f"No such container: {ref}"}, 404)
-        if method == "GET" and parts[2:] == ["json"]:
-            (container,) = found
-            config = {"Labels": container["Labels"]}
-            return self.daemon.answer({"Id": container["Id"], "Config": config})
+        (container,) = found
+        if method == "GET" and action == ("json",):
+            return self.daemon.answer(self._inspect(container))
+        if method == "POST" and action == ("start",):
+            refused = None if self.refuse is None else self.refuse(START, container)
+            if refused is not None:
+                return self.daemon.answer({"message": refused[1]}, refused[0])
+            self._start(container)
+        elif method == "DELETE" and container["Id"] not in self._added:
+            self.containers.remove(container)
         return self.daemon.answer(b"", 204)
+
+    def _inspect(self, container: Mapping[str, Any]) -> dict[str, object]:
+        return {
+            "Id": container["Id"],
+            "Config": {key: container.get(key) for key in ("Labels", "Image", "Cmd")},
+            "HostConfig": {"PortBindings": {}, **container.get("HostConfig", {})},
+            "NetworkSettings": {"Ports": dict.fromkeys(container.get("ExposedPorts", {}))},
+        }
+
+    def _start(self, container: dict[str, Any]) -> None:
+        container["State"] = "running"
+        container["Ports"] = []
+        for key, bindings in container.get("HostConfig", {}).get("PortBindings", {}).items():
+            private, kind = key.split("/")
+            for binding in bindings:
+                self._ports += 1
+                port = {
+                    "IP": binding["HostIp"],
+                    "PrivatePort": int(private),
+                    "PublicPort": int(binding["HostPort"] or 55000 + self._ports),
+                    "Type": kind,
+                }
+                container["Ports"].append(port)
 
     def sent(self, path: str) -> list[dict[str, Any]]:
         """The bodies of the `POST` requests for `path`, in order."""
@@ -278,11 +330,20 @@ class FakeEngine:
         async def handler(
             request: Message, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
         ) -> None:
-            if path in self.errors:
-                status, message = self.errors[path]
+            body = json.loads(request.body)
+            refused = self.errors.get(path)
+            if refused is None and self.refuse is not None:
+                refused = self.refuse(path, body)
+            if refused is not None:
+                status, message = refused
                 await self.daemon.answer({"message": message}, status)(request, reader, writer)
                 return
-            created = {**json.loads(request.body), "Id": f"{len(items) + 1:064x}"}
+            self._ids += 1
+            created = {**body, "Id": f"{self._ids:064x}"}
+            if items is self.networks:
+                created["IPAM"] = {"Config": [{"Subnet": f"172.{18 + len(items)}.0.0/16"}]}
+            else:
+                created["State"] = "created"
             items.append(created)
             answer = {"Id": created["Id"], "Warnings": []}
             await self.daemon.answer(answer, 201)(request, reader, writer)

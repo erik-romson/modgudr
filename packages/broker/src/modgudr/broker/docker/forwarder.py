@@ -211,7 +211,15 @@ def relay_command(target: str, ports: Mapping[int, int]) -> list[str]:
     return _command("relay", {"target": target, "ports": listens})
 
 
-def exit_command(routes: Mapping[int, Egress], lists: Mapping[str, Sequence[str]]) -> list[str]:
-    """An exit: `routes` maps a listen port to its destination, `lists` is `exit_lists`."""
+def exit_command(
+    routes: Mapping[int, Egress],
+    lists: Mapping[str, Sequence[str]],
+    hosts: Mapping[str, Sequence[str]] | None = None,
+) -> list[str]:
+    """An exit: `routes` maps a listen port to its destination, `lists` is `exit_lists`. Only tests
+    give `hosts`."""
     destinations = {str(listen): str(route) for listen, route in routes.items()}
-    return _command("exit", {"routes": destinations, **lists})
+    config: dict[str, object] = {"routes": destinations, **lists}
+    if hosts is not None:
+        config["hosts"] = hosts
+    return _command("exit", config)

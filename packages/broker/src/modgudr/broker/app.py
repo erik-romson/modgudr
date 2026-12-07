@@ -21,7 +21,7 @@ import logging
 import os
 import pwd
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -167,9 +167,11 @@ class BrokerConfig:
     #: `LANG` and `LC_*` of the broker's environment, for children that get a locale (`az`, M18).
     locale: Mapping[str, str] = field(default_factory=dict[str, str])
     #: Test seams of the Docker front: whose session a connection is (None means
-    #: `Broker.agent_sessions`), and the install id (None means the one in the run directory).
+    #: `Broker.agent_sessions`), the install id (None means the one in the run directory), and
+    #: answers by name that an exit uses instead of DNS, read whenever an exit is created.
     docker_sessions: SessionSource | None = None
     docker_install_id: str | None = None
+    docker_exit_hosts: Mapping[str, Sequence[str]] | None = None
 
     @property
     def human_socket(self) -> Path:
@@ -508,6 +510,7 @@ class Broker:
                 credentials=RegistryCredentials(
                     policy=self.policy, secrets=self.secrets, check_session=self.check_session
                 ),
+                exit_hosts=config.docker_exit_hosts,
             )
             channels.append((Channel.DOCKER, config.docker_socket, self._docker.handle))
         for channel, path, handler in channels:

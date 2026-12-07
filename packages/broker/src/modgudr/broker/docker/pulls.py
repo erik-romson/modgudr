@@ -10,8 +10,11 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from pydantic import BaseModel, TypeAdapter
+
 from .containers import Allowed, Query
 from .credentials import RegistryCredentials
+from .daemon import Daemon, DaemonError, error_answer, own_request, parse_answer
 from .http import Request
 from .images import ImageRef, parse_image
 from .model import Profile
@@ -23,6 +26,22 @@ PULL = "/images/create"
 
 _INSPECT = re.compile(r"/images/(.+)/json")
 _PULL_KEYS = frozenset({"fromImage", "tag", "platform"})
+#: More than one message of a pull's progress.
+_TAIL = 64 * 1024
+
+
+class _Detail(BaseModel):
+    message: str
+
+
+class _Progress(BaseModel):
+    """A message of a pull's progress. The status was 200 before the pull could fail."""
+
+    error: str | None = None
+    errorDetail: _Detail | None = None
+
+
+_PROGRESS = TypeAdapter(_Progress)
 
 
 @dataclass(frozen=True)
@@ -53,13 +72,52 @@ async def allow(
     image = _listed(profiles, wanted)
     if image is None:
         raise Refusal(403, "image", f"modgudr: no profile lists the image {wanted}")
-    assert image.digest is not None
-    query = [("fromImage", image.name), ("tag", image.digest)]
+    query = _pull_query(image)
     if "platform" in given:
-        query.append(("platform", given["platform"]))
+        query = (*query, ("platform", given["platform"]))
+    return Allowed(PULL, query, headers=await _auth_headers(image, credentials))
+
+
+async def ensure_image(daemon: Daemon, image: ImageRef, credentials: RegistryCredentials) -> None:
+    """Pull an image of the broker's own when the daemon does not have it. Raises DaemonError."""
+    status, content = await daemon.ask("GET", f"/images/{image.pinned}/json")
+    if status == 200:
+        return
+    if status != 404:
+        raise error_answer(status, content)
+    try:
+        headers = await _auth_headers(image, credentials)
+    except Refusal as exc:
+        raise _not_pulled(image, str(exc).removeprefix("modgudr: ")) from exc
+    encoded = own_request("POST", PULL, _pull_query(image), headers)
+    tail = b""
+    async with daemon.connect() as upstream:
+        response = await upstream.request("POST", encoded)
+        if response.status != 200:
+            raise error_answer(response.status, await upstream.read(response))
+        async for data in upstream.body(response):
+            tail = (tail + data)[-_TAIL:]
+    last = parse_answer(_PROGRESS, tail.rstrip().rpartition(b"\n")[2])
+    error = last.errorDetail.message if last.errorDetail is not None else last.error
+    if error is not None:
+        raise _not_pulled(image, error)
+
+
+def _not_pulled(image: ImageRef, reason: str) -> DaemonError:
+    return DaemonError(f"the image {image} cannot be pulled: {reason}")
+
+
+def _pull_query(image: ImageRef) -> Query:
+    assert image.digest is not None
+    return ("fromImage", image.name), ("tag", image.digest)
+
+
+async def _auth_headers(
+    image: ImageRef, credentials: RegistryCredentials
+) -> tuple[tuple[str, str], ...]:
+    """Raises Refusal."""
     auth = await credentials.header(image.registry)
-    headers = () if auth is None else (("X-Registry-Auth", auth),)
-    return Allowed(PULL, tuple(query), headers=headers)
+    return () if auth is None else (("X-Registry-Auth", auth),)
 
 
 def _inspect(ref: str, query: Query, profiles: Mapping[str, Profile]) -> Allowed:

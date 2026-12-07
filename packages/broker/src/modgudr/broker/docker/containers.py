@@ -17,12 +17,12 @@ from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from . import execs, labels
+from . import execs, labels, rewrite
 from .daemon import Daemon, DaemonError
 from .http import Request
 from .identity import AgentSession
 from .model import Profile
-from .ownership import OwnedContainer, owned_container, owns
+from .ownership import Listed, OwnedContainer, ingress_forwarders, owned_container, owns
 from .refusal import Refusal
 
 RULE = "query"
@@ -129,6 +129,10 @@ class Allowed:
     rewrite: Callable[[bytes], bytes] | None = None
     #: The broker's own headers. They can hold a credential.
     headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    #: The workload that a start is for: its forwarders have to run first.
+    starts: OwnedContainer | None = None
+    #: The workload that a 204 removes: its ingress forwarder goes with it.
+    removes: OwnedContainer | None = None
 
     @property
     def last(self) -> bool:
@@ -164,8 +168,12 @@ async def allow(
     query = request.query
     _check_query(found, query)
     if found.ref is None:
-        rewrite = partial(_only_owned, install_id=install_id, session=session)
-        return Allowed(LIST, _owned_filters(query, install_id, session), rewrite=rewrite)
+        filters = _owned_filters(query, install_id, session)
+        forwarders = await ingress_forwarders(daemon, install_id, session)
+        only_owned = partial(
+            _only_owned, install_id=install_id, session=session, forwarders=forwarders
+        )
+        return Allowed(LIST, filters, rewrite=only_owned)
     if found.family == "exec":
         known.check(session, found.ref)
         path = f"/exec/{found.ref}/{found.action}"
@@ -178,6 +186,14 @@ async def allow(
     if found.method == "DELETE":
         # The anonymous volumes go with the container.
         query = (*(pair for pair in query if pair[0] != "v"), ("v", "1"))
+        return Allowed(path, query, removes=container)
+    if found.action == "start":
+        return Allowed(path, query, starts=container)
+    if found.action == "json":
+        forwarder = (await ingress_forwarders(daemon, install_id, session)).get(container.alias)
+        if forwarder is None:
+            return Allowed(path, query)
+        return Allowed(path, query, rewrite=partial(rewrite.inspect_answer, forwarder=forwarder))
     if found.action == "exec":
         _check_unsealed(container, profiles, "exec")
         checked = execs.check_create(body)
@@ -254,14 +270,20 @@ def _owned_filters(query: Query, install_id: str, session: AgentSession) -> Quer
     return (*others, ("filters", json.dumps(filters)))
 
 
-def _only_owned(content: bytes, *, install_id: str, session: AgentSession) -> bytes:
-    """The daemon's list without what is not the session's."""
+def _only_owned(
+    content: bytes, *, install_id: str, session: AgentSession, forwarders: Mapping[str, Listed]
+) -> bytes:
+    """The daemon's list without what is not the session's, and with the ports of `forwarders`."""
+    owned: list[dict[str, object]] = []
     try:
-        owned = [
-            item
-            for item in _ITEMS.validate_json(content)
-            if owns(install_id, session, _LABELS.validate_python(item.get("Labels")))
-        ]
+        for item in _ITEMS.validate_json(content):
+            item_labels = _LABELS.validate_python(item.get("Labels")) or {}
+            if not owns(install_id, session, item_labels):
+                continue
+            forwarder = forwarders.get(str(item_labels.get(labels.ALIAS)))
+            if forwarder is not None:
+                item["Ports"] = rewrite.list_ports(item.get("Ports"), forwarder)
+            owned.append(item)
     except ValidationError as exc:
         raise DaemonError("the Docker daemon's answer is not usable") from exc
     return json.dumps(owned, separators=(",", ":")).encode("ascii")

@@ -10,6 +10,8 @@ from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterable
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
+from pydantic import TypeAdapter, ValidationError
+
 from .http import (
     Headers,
     HttpError,
@@ -43,6 +45,9 @@ def format_version(version: Version) -> str:
 
 class DaemonError(Exception):
     """The daemon gave no usable answer. The message is for the client."""
+
+    #: The status of the client's answer.
+    status = 502
 
 
 class UpgradeError(DaemonError):
@@ -84,6 +89,14 @@ def error_answer(status: int, content: bytes) -> DaemonError:
     return DaemonError(f"the Docker daemon answered {status}: {_message(content)}")
 
 
+def parse_answer[T](expected: TypeAdapter[T], content: bytes) -> T:
+    """The JSON of an answer. Raises DaemonError when it is not as expected."""
+    try:
+        return expected.validate_json(content)
+    except ValidationError as exc:
+        raise DaemonError("the Docker daemon's answer is not usable") from exc
+
+
 class Upstream:
     """One connection to the daemon. It carries one request."""
 
@@ -122,6 +135,19 @@ class Upstream:
             if len(content) > MAX_ANSWER:
                 raise DaemonError(f"the Docker daemon's answer is larger than {MAX_ANSWER} bytes")
         return bytes(content)
+
+
+def own_request(
+    method: str,
+    path: str,
+    query: Iterable[tuple[str, str]] = (),
+    headers: Iterable[tuple[str, str]] = (),
+    body: bytes | None = None,
+) -> bytes:
+    """A request of the broker's own. A `POST` always has a body, if only an empty one."""
+    if body is None and method == "POST":
+        body = b""
+    return encode_request(method, f"/v{format_version(MIN_API)}{path}", query, headers, body)
 
 
 class Daemon:
@@ -170,12 +196,11 @@ class Daemon:
         body: object = None,
     ) -> tuple[int, bytes]:
         """Like `call`, for the caller that reads the status itself."""
-        target = f"/v{format_version(MIN_API)}{path}"
         if body is None:
-            encoded = encode_request(method, target, query)
+            encoded = own_request(method, path, query)
         else:
             headers = [("Content-Type", "application/json")]
-            encoded = encode_request(method, target, query, headers, json.dumps(body).encode())
+            encoded = own_request(method, path, query, headers, json.dumps(body).encode())
         async with self.connect() as upstream:
             response = await upstream.request(method, encoded)
             content = await upstream.read(response)
@@ -186,8 +211,7 @@ class Daemon:
         broker's own `_ping`, and again after a connection to the daemon failed."""
         if self._shared is None:
             async with self.connect() as upstream:
-                path = f"/v{format_version(MIN_API)}/_ping"
-                response = await upstream.request("GET", encode_request("GET", path))
+                response = await upstream.request("GET", own_request("GET", "/_ping"))
             shared = shared_version(response.headers)
             if shared is None:
                 raise DaemonError(

@@ -12,7 +12,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import Callable, Collection, Coroutine, Mapping
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
 
@@ -129,6 +129,7 @@ class _Call:
     slot: Slot | None
     #: For the endpoints of `containers.py` and `pulls.py`.
     allowed: containers.Allowed | None
+    resources: Resources
 
     @property
     def keep_alive(self) -> bool:
@@ -157,7 +158,9 @@ class DockerFront:
         sessions: SessionSource,
         install_id: str,
         credentials: RegistryCredentials,
+        exit_hosts: Mapping[str, Sequence[str]] | None,
     ) -> None:
+        """`exit_hosts` is for tests: the `hosts` of every exit."""
         self._credentials = credentials
         self._policy = policy
         self._trust = trust
@@ -172,7 +175,10 @@ class DockerFront:
             daemon=self._daemon,
             audit=audit,
             install_id=install_id,
-            max_containers=policy.ceiling.maxContainers,
+            ceiling=policy.ceiling,
+            target_hosts=target_hosts,
+            credentials=credentials,
+            exit_hosts=exit_hosts,
         )
         self._execs = Execs()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -281,7 +287,9 @@ class DockerFront:
         except Refusal as exc:
             refusal = exc
         else:
-            call = _Call(audit_id, session, request, api, path, body, slot, allowed)
+            call = _Call(
+                audit_id, session, request, api, path, body, slot, allowed, self._resources
+            )
             keep = await self._forward(conn, call)
             if not keep and route is not None and route.endpoint.hijacks:
                 await _linger(conn)
@@ -395,7 +403,9 @@ class DockerFront:
         hijacks = allowed is not None and allowed.hijacks
         try:
             if slot is not None:
-                await self._resources.ensure_network(slot, call.audit_id)
+                await self._resources.prepare(slot, call.audit_id)
+            elif allowed is not None and allowed.starts is not None:
+                await self._resources.start_forwarders(call.session, allowed.starts)
             async with self._daemon.connect() as upstream:
                 if hijacks:
                     await self._hijack(conn, call, upstream, answer, record)
@@ -407,14 +417,14 @@ class DockerFront:
         except DaemonError as exc:
             if slot is not None:
                 # Before the answer, so that the client can try again at once.
-                slot.release()
+                await self._resources.give_up(slot, call.audit_id)
             record["error"] = str(exc)
             if answer.status is not None:
                 # Part of the answer is out: only closing tells the client that the rest is not.
                 return False
-            answer.status = 502
+            answer.status = exc.status
             keep = call.keep_alive and not isinstance(exc, UpgradeError)
-            await _send_message(conn, request, 502, f"modgudr: {exc}", keep=keep)
+            await _send_message(conn, request, exc.status, f"modgudr: {exc}", keep=keep)
             return keep
         finally:
             await self._audit.completion(
@@ -573,9 +583,12 @@ async def _relay(
         content = _pin_version(await upstream.read(response), newest)
     elif slot is not None:
         content = await upstream.read(response)
-        slot.answered(response.status, content)
+        await call.resources.answered(slot, response.status, content, call.audit_id)
     elif allowed is not None and allowed.rewrite is not None and response.status in (200, 201):
         content = allowed.rewrite(await upstream.read(response))
+    elif allowed is not None and allowed.removes is not None and response.status == 204:
+        # Before the answer, so that the client can use the ports again at once.
+        await call.resources.remove_ingress(call.session, allowed.removes, call.audit_id)
     if content is not None:
         headers = [(k, v) for k, v in headers if k.lower() != "content-length"]
         headers.append(("Content-Length", str(len(content))))
