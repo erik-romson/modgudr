@@ -18,20 +18,24 @@ from typing import cast
 
 from ..audit import AuditUnavailable, AuditWriter, new_audit_id
 from ..server import Channel, SupportsGetsockopt
-from . import containers
+from . import containers, hijack
 from .create import CreateContext, check_create, check_query
 from .daemon import (
     MIN_API,
     Daemon,
     DaemonError,
+    UpgradeError,
     Upstream,
     Version,
     format_version,
     parse_version,
     shared_version,
 )
+from .execs import Execs
 from .http import (
     MAX_BODY,
+    UPGRADE,
+    Headers,
     HttpError,
     Request,
     Response,
@@ -56,6 +60,8 @@ log = logging.getLogger("modgudr.broker")
 IDLE = 30.0
 #: How long a client may go on sending after it was refused.
 LINGER = 2.0
+#: How often a raw stream looks whether its session still runs.
+SESSION_POLL = 1.0
 
 NO_SESSION = (
     "no Claude Code session was found for this connection; see `modgudr doctor --agent claude`"
@@ -108,6 +114,27 @@ class _Connection:
         return fields
 
 
+@dataclass(frozen=True)
+class _Call:
+    """A request that passed every check and has its decision record."""
+
+    audit_id: str
+    session: AgentSession
+    request: Request
+    api: str | None
+    path: str
+    body: bytes | None
+    #: For a create.
+    slot: Slot | None
+    #: For the endpoints of `containers.py`.
+    allowed: containers.Allowed | None
+
+    @property
+    def keep_alive(self) -> bool:
+        """Whether the connection may carry another request after this one."""
+        return self.request.keep_alive and not (self.allowed is not None and self.allowed.last)
+
+
 @dataclass
 class _Answer:
     """What the client got of the answer to a forwarded request."""
@@ -144,6 +171,7 @@ class DockerFront:
             install_id=install_id,
             max_containers=policy.ceiling.maxContainers,
         )
+        self._execs = Execs()
         self._tasks: set[asyncio.Task[None]] = set()
 
     def close(self) -> set[asyncio.Task[None]]:
@@ -195,6 +223,7 @@ class DockerFront:
         body: bytes | None = None
         #: Whether nothing of this request is left to read.
         complete = False
+        route: containers.Route | None = None
         slot: Slot | None = None
         allowed: containers.Allowed | None = None
         try:
@@ -204,6 +233,7 @@ class DockerFront:
                 return False
             api, path = _split_version(request.path)
             fields.update(method=request.method, path=path, apiVersion=api)
+            route = containers.route(request.method, path)
             await self._audit.recover()
             session = self._check_peer(conn)
             if not request.expects_continue:
@@ -211,7 +241,6 @@ class DockerFront:
                 complete = True
             profiles = await self._profiles(session)
             await self._check_version(api, path)
-            route = containers.route(request.method, path)
             if route is None and (request.method, path) not in ROUTES:
                 message = f"{request.method} {path} is not allowed through docker.sock"
                 raise Refusal(403, "route", f"modgudr: {message}")
@@ -222,11 +251,15 @@ class DockerFront:
             if route is not None:
                 allowed = await containers.allow(
                     route,
-                    request.query,
+                    request,
+                    body or b"",
                     daemon=self._daemon,
+                    known=self._execs,
                     install_id=self.install_id,
                     session=session,
+                    profiles=profiles,
                 )
+                fields.update(allowed.audit)
             elif path == CREATE:
                 slot = await self._check_create(session, profiles, request, body)
             await self._audit.decision(audit_id, **fields)
@@ -240,10 +273,17 @@ class DockerFront:
         except Refusal as exc:
             refusal = exc
         else:
-            return await self._forward(conn, request, api, path, body, audit_id, slot, allowed)
+            call = _Call(audit_id, session, request, api, path, body, slot, allowed)
+            keep = await self._forward(conn, call)
+            if not keep and route is not None and route.endpoint.hijacks:
+                await _linger(conn)
+            return keep
         finally:
             if slot is not None:
                 slot.release()
+        if route is not None and route.endpoint.hijacks:
+            # What follows may be meant for the stream.
+            complete = False
         if refusal.status != 503:
             refusal = await self._record(refusal, audit_id, fields)
         keep = complete and request is not None and request.keep_alive
@@ -338,42 +378,21 @@ class DockerFront:
 
     # --- forwarding -------------------------------------------------------------------------
 
-    async def _forward(
-        self,
-        conn: _Connection,
-        request: Request,
-        api: str | None,
-        path: str,
-        body: bytes | None,
-        audit_id: str,
-        slot: Slot | None,
-        allowed: containers.Allowed | None,
-    ) -> bool:
+    async def _forward(self, conn: _Connection, call: _Call) -> bool:
         """Forward an audited request. False when the connection has to close."""
         started = time.monotonic()
         answer = _Answer()
         record: dict[str, object] = {}
-        prefix = "" if api is None else f"/v{api}"
-        headers = [
-            (name, value)
-            for name in _REQUEST_HEADERS
-            for value in header_values(request.headers, name.lower())[:1]
-        ]
-        target, query = path, request.query
-        if allowed is not None:
-            target, query = allowed.path, allowed.query
-            headers = [(name, value) for name, value in headers if name != "Content-Type"]
-            body = b"" if request.method == "POST" else None
-        if slot is not None:
-            headers = [(name, value) for name, value in headers if name != "Content-Type"]
-            headers.append(("Content-Type", "application/json"))
-            body = json.dumps(slot.plan.body).encode("ascii")
-        encoded = encode_request(request.method, prefix + target, query, headers, body)
+        request, slot, allowed = call.request, call.slot, call.allowed
+        hijacks = allowed is not None and allowed.hijacks
         try:
             if slot is not None:
-                await self._resources.ensure_network(slot, audit_id)
+                await self._resources.ensure_network(slot, call.audit_id)
             async with self._daemon.connect() as upstream:
-                exchange = _exchange(conn, request, path, upstream, encoded, answer, slot, allowed)
+                if hijacks:
+                    await self._hijack(conn, call, upstream, answer, record)
+                    return False
+                exchange = _exchange(conn, call, upstream, answer)
                 if allowed is not None and allowed.streams:
                     return await _while_connected(conn, exchange)
                 return await exchange
@@ -386,12 +405,12 @@ class DockerFront:
                 # Part of the answer is out: only closing tells the client that the rest is not.
                 return False
             answer.status = 502
-            keep = request.keep_alive
+            keep = call.keep_alive and not isinstance(exc, UpgradeError)
             await _send_message(conn, request, 502, f"modgudr: {exc}", keep=keep)
             return keep
         finally:
             await self._audit.completion(
-                audit_id,
+                call.audit_id,
                 channel=Channel.DOCKER.value,
                 op="docker",
                 status=answer.status,
@@ -399,6 +418,64 @@ class DockerFront:
                 durationMs=int((time.monotonic() - started) * 1000),
                 **record,
             )
+
+    async def _hijack(
+        self,
+        conn: _Connection,
+        call: _Call,
+        upstream: Upstream,
+        answer: _Answer,
+        record: dict[str, object],
+    ) -> None:
+        """Forward a request that asks for a raw stream. The stream lasts until both sides are done
+        with it, the session ends or the broker stops; `record` gets the cause."""
+        stream = asyncio.create_task(_stream(conn, call, upstream, answer, record))
+        ended = asyncio.create_task(self._session_end(call.session))
+        try:
+            await asyncio.wait((stream, ended), return_when=asyncio.FIRST_COMPLETED)
+            if stream.done():
+                stream.result()
+            else:
+                record["endCause"] = "session-end"
+        except asyncio.CancelledError:
+            record["endCause"] = "shutdown"
+            raise
+        finally:
+            stream.cancel()
+            ended.cancel()
+            await asyncio.gather(stream, ended, return_exceptions=True)
+            if "endCause" in record:
+                # Nothing of the stream waits in the writer: `hijack.relay` sends past it.
+                conn.writer.transport.abort()
+
+    async def _session_end(self, session: AgentSession) -> None:
+        while self._sessions.alive(session.key):
+            await asyncio.sleep(SESSION_POLL)
+
+
+def _encode(call: _Call) -> bytes:
+    """What the daemon gets for a request."""
+    request, allowed = call.request, call.allowed
+    headers = [
+        (name, value)
+        for name in _REQUEST_HEADERS
+        for value in header_values(request.headers, name.lower())[:1]
+    ]
+    target, query, body = call.path, request.query, call.body
+    built: Mapping[str, object] | None = None
+    if allowed is not None:
+        target, query, built = allowed.path, allowed.query, allowed.body
+        body = b"" if request.method == "POST" else None
+    elif call.slot is not None:
+        built = call.slot.plan.body
+    if allowed is not None or built is not None:
+        headers = [(name, value) for name, value in headers if name != "Content-Type"]
+    if built is not None:
+        headers.append(("Content-Type", "application/json"))
+        body = json.dumps(built).encode("ascii")
+    prefix = "" if call.api is None else f"/v{call.api}"
+    upgrade = allowed is not None and allowed.hijacks
+    return encode_request(request.method, prefix + target, query, headers, body, upgrade=upgrade)
 
 
 def _split_version(path: str) -> tuple[str | None, str]:
@@ -429,41 +506,57 @@ async def _while_connected(conn: _Connection, exchange: Coroutine[None, None, bo
         await asyncio.gather(relay, left, return_exceptions=True)
 
 
-async def _exchange(
+async def _exchange(conn: _Connection, call: _Call, upstream: Upstream, answer: _Answer) -> bool:
+    response = await upstream.request(call.request.method, _encode(call))
+    return await _relay(conn, call, upstream, response, answer)
+
+
+async def _stream(
     conn: _Connection,
-    request: Request,
-    path: str,
+    call: _Call,
     upstream: Upstream,
-    encoded: bytes,
     answer: _Answer,
-    slot: Slot | None,
-    allowed: containers.Allowed | None,
-) -> bool:
-    response = await upstream.request(request.method, encoded)
-    return await _relay(conn, request, path, upstream, response, answer, slot, allowed)
+    record: dict[str, object],
+) -> None:
+    """Like `_exchange`, for a request that asks for a raw stream."""
+    response = await upstream.request(call.request.method, _encode(call), upgrade=True)
+    if response.status != 101:
+        await _relay(conn, call, upstream, response, answer)
+        return
+    headers = _end_to_end(response.headers, shared_version(response.headers))
+    answer.status = 101
+    conn.writer.write(encode_response_head(101, response.reason, [*headers, *UPGRADE]))
+    reader, writer = upstream.raw()
+    to_daemon = hijack.Direction(conn.reader, writer)
+    to_client = hijack.Direction(reader, conn.writer)
+    try:
+        record["endCause"] = await hijack.relay(to_daemon, to_client)
+    except OSError:
+        # Gone before the stream began. The daemon has only just answered, so it is the client.
+        record["endCause"] = "client"
+    finally:
+        answer.sent = to_client.passed
+        record["bytesFromClient"] = to_daemon.passed
+
+
+def _end_to_end(headers: Headers, newest: Version | None) -> list[tuple[str, str]]:
+    """The daemon's headers for the client, with the API version both sides speak."""
+    passed = [(k, v) for k, v in headers if k.lower() not in _CONNECTION_HEADERS]
+    if newest is None:
+        return passed
+    return [(k, format_version(newest) if k.lower() == "api-version" else v) for k, v in passed]
 
 
 async def _relay(
-    conn: _Connection,
-    request: Request,
-    path: str,
-    upstream: Upstream,
-    response: Response,
-    answer: _Answer,
-    slot: Slot | None,
-    allowed: containers.Allowed | None,
+    conn: _Connection, call: _Call, upstream: Upstream, response: Response, answer: _Answer
 ) -> bool:
-    """Pass the daemon's answer on, with the API version both sides speak. False when the
-    connection has to close."""
+    """Pass the daemon's answer on. False when the connection has to close."""
+    request, path, slot, allowed = call.request, call.path, call.slot, call.allowed
     newest = shared_version(response.headers)
     if newest is None and response.status == 200 and path in UNVERSIONED:
         raise DaemonError("the Docker daemon answered without an Api-Version")
-    headers = [(k, v) for k, v in response.headers if k.lower() not in _CONNECTION_HEADERS]
-    if newest is not None:
-        headers = [
-            (k, format_version(newest) if k.lower() == "api-version" else v) for k, v in headers
-        ]
-    keep = request.keep_alive and not (allowed is not None and allowed.streams)
+    headers = _end_to_end(response.headers, newest)
+    keep = call.keep_alive
     content: bytes | None = None
     chunked = False
     if newest is not None and response.status == 200 and path == "/version":
@@ -471,7 +564,7 @@ async def _relay(
     elif slot is not None:
         content = await upstream.read(response)
         slot.answered(response.status, content)
-    elif allowed is not None and allowed.rewrite is not None and response.status == 200:
+    elif allowed is not None and allowed.rewrite is not None and response.status in (200, 201):
         content = allowed.rewrite(await upstream.read(response))
     if content is not None:
         headers = [(k, v) for k, v in headers if k.lower() != "content-length"]
@@ -539,8 +632,9 @@ async def _send_message(
 
 async def _linger(conn: _Connection) -> None:
     """Drop what the client still sends: closing at once could cost it the answer."""
-    conn.writer.write_eof()
-    with contextlib.suppress(TimeoutError):
+    # An OSError is a client that is gone, or the timeout.
+    with contextlib.suppress(OSError):
+        conn.writer.write_eof()
         async with asyncio.timeout(LINGER):
             while await conn.reader.read(64 * 1024):
                 pass

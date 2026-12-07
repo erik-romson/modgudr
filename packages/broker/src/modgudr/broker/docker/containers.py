@@ -1,29 +1,35 @@
-"""The endpoints of a session's containers: what a client may ask, and what the daemon gets.
+"""The endpoints of a session's containers and their exec instances: what a client may ask, and
+what the daemon gets.
 
 A client's reference is resolved to the full id of an owned container, and the list holds only
-owned containers. None of these endpoints takes a body, so the daemon gets none.
+owned containers. An exec id has to be one that the session created. The daemon gets a body only
+for an exec create and an exec start, built from the checked values.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from functools import partial
+from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from . import labels
+from . import execs, labels
 from .daemon import Daemon, DaemonError
+from .http import Request
 from .identity import AgentSession
-from .ownership import owned_id, owns
+from .model import Profile
+from .ownership import OwnedContainer, owned_container, owns
 from .refusal import Refusal
 
 RULE = "query"
 LIST = "/containers/json"
 
 Query = tuple[tuple[str, str], ...]
+Family = Literal["containers", "exec"]
 
 
 @dataclass(frozen=True)
@@ -32,12 +38,14 @@ class _Endpoint:
     keys: frozenset[str]
     #: The answer can last as long as the container runs.
     streams: bool = False
+    #: The connection can become a raw stream, so what follows the request is never read as one.
+    hijacks: bool = False
 
 
 _LIST = _Endpoint(frozenset({"all", "limit", "size", "filters"}))
 
 #: By method and what follows the reference in the path.
-_ENDPOINTS = {
+_CONTAINER = {
     ("POST", "start"): _Endpoint(frozenset()),
     ("POST", "stop"): _Endpoint(frozenset({"signal", "t"})),
     ("POST", "kill"): _Endpoint(frozenset({"signal"})),
@@ -51,9 +59,23 @@ _ENDPOINTS = {
         ),
         streams=True,
     ),
+    ("POST", "attach"): _Endpoint(
+        frozenset({"stream", "stdin", "stdout", "stderr", "logs", "detachKeys"}), hijacks=True
+    ),
+    ("POST", "exec"): _Endpoint(frozenset()),
 }
 
-_PATH = re.compile(r"/containers/([a-zA-Z0-9][a-zA-Z0-9_.-]*)(?:/([a-z]+))?")
+#: The same for an exec id.
+_EXEC = {
+    ("POST", "start"): _Endpoint(frozenset(), hijacks=True),
+    ("GET", "json"): _Endpoint(frozenset()),
+    ("POST", "resize"): _Endpoint(frozenset({"h", "w"})),
+}
+
+_PATH = re.compile(r"/(containers|exec)/([a-zA-Z0-9][a-zA-Z0-9_.-]*)(?:/([a-z]+))?")
+
+#: The values of a query flag that surely mean "off" to the daemon.
+_OFF = frozenset({"", "0", "false"})
 
 _SIGNALS = {
     "SIGHUP": 1,
@@ -83,8 +105,9 @@ _LABELS = TypeAdapter(dict[str, object] | None)
 @dataclass(frozen=True)
 class Route:
     method: str
+    family: Family
     action: str
-    #: The client's reference to a container. None for the list.
+    #: The client's reference to a container, or an exec id. None for the list.
     ref: str | None
     endpoint: _Endpoint
 
@@ -96,38 +119,104 @@ class Allowed:
     path: str
     query: Query
     streams: bool = False
-    #: Makes the client's answer from the body of the daemon's 200.
+    #: A `101` turns the connection into a raw stream.
+    hijacks: bool = False
+    #: Sent as JSON. None for no body.
+    body: Mapping[str, object] | None = None
+    #: What the decision record says besides the request.
+    audit: Mapping[str, object] = field(default_factory=dict[str, object])
+    #: Makes the client's answer from the body of the daemon's 200 or 201.
     rewrite: Callable[[bytes], bytes] | None = None
+
+    @property
+    def last(self) -> bool:
+        """Whether the connection closes after the answer."""
+        return self.streams or self.hijacks
 
 
 def route(method: str, path: str) -> Route | None:
     """The endpoint of this module that a request is for, if any."""
     if (method, path) == ("GET", LIST):
-        return Route(method, "", None, _LIST)
+        return Route(method, "containers", "", None, _LIST)
     match = _PATH.fullmatch(path)
     if match is None:
         return None
-    action = match[2] or ""
-    endpoint = _ENDPOINTS.get((method, action))
-    return None if endpoint is None else Route(method, action, match[1], endpoint)
+    family: Family = "exec" if match[1] == "exec" else "containers"
+    action = match[3] or ""
+    endpoint = (_EXEC if family == "exec" else _CONTAINER).get((method, action))
+    return None if endpoint is None else Route(method, family, action, match[2], endpoint)
 
 
 async def allow(
-    found: Route, query: Query, *, daemon: Daemon, install_id: str, session: AgentSession
+    found: Route,
+    request: Request,
+    body: bytes,
+    *,
+    daemon: Daemon,
+    known: execs.Execs,
+    install_id: str,
+    session: AgentSession,
+    profiles: Mapping[str, Profile],
 ) -> Allowed:
     """Check a request of a route. Raises Refusal and DaemonError."""
+    query = request.query
     _check_query(found, query)
     if found.ref is None:
         rewrite = partial(_only_owned, install_id=install_id, session=session)
         return Allowed(LIST, _owned_filters(query, install_id, session), rewrite=rewrite)
-    container = await owned_id(daemon, install_id, session, found.ref)
-    path = f"/containers/{container}"
+    if found.family == "exec":
+        known.check(session, found.ref)
+        path = f"/exec/{found.ref}/{found.action}"
+        start = found.action == "start"
+        return _exec_start(path, request, body) if start else Allowed(path, query)
+    container = await owned_container(daemon, install_id, session, found.ref)
+    path = f"/containers/{container.id}"
     if found.action:
         path += f"/{found.action}"
     if found.method == "DELETE":
         # The anonymous volumes go with the container.
         query = (*(pair for pair in query if pair[0] != "v"), ("v", "1"))
-    return Allowed(path, query, found.endpoint.streams)
+    if found.action == "exec":
+        _check_unsealed(container, profiles, "exec")
+        checked = execs.check_create(body)
+        return Allowed(
+            path,
+            query,
+            body=checked,
+            audit=execs.audit_fields(checked),
+            rewrite=partial(known.remember, session=session, container=container.id),
+        )
+    if found.action == "attach":
+        if dict(query).get("stdin", "") not in _OFF:
+            _check_unsealed(container, profiles, "attach with stdin")
+        _check_upgrade(request)
+    return Allowed(path, query, found.endpoint.streams, found.endpoint.hijacks)
+
+
+def _exec_start(path: str, request: Request, body: bytes) -> Allowed:
+    """An exec start. Detached, it is a request like any other."""
+    checked = execs.check_start(body)
+    attached = not checked.get("Detach")
+    if attached:
+        _check_upgrade(request)
+    return Allowed(path, (), hijacks=attached, body=checked)
+
+
+def _check_upgrade(request: Request) -> None:
+    if not request.upgrades:
+        message = "modgudr: this needs the headers `Connection: Upgrade` and `Upgrade: tcp`"
+        raise Refusal(400, "upgrade", message)
+
+
+def _check_unsealed(container: OwnedContainer, profiles: Mapping[str, Profile], what: str) -> None:
+    """Nothing but the image's own process gets into a sealed container. The profile counts as it
+    is now; without it nothing says that the container is not sealed."""
+    profile = profiles.get(container.profile)
+    if profile is None:
+        reason = f"the container's profile {container.profile!r} no longer applies"
+        raise Refusal(403, "sealed", f"modgudr: {what} is not allowed: {reason}")
+    if profile.sealed:
+        raise Refusal(403, "sealed", f"modgudr: {what} is not allowed in a sealed profile")
 
 
 def _check_query(found: Route, query: Query) -> None:

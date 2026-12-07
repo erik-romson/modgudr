@@ -33,6 +33,8 @@ _LENGTH = re.compile(r"[0-9]{1,18}")
 _CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,8}")
 
 Headers = tuple[tuple[str, str], ...]
+#: What asks for a raw stream in place of HTTP, and what grants it.
+UPGRADE: Headers = (("Connection", "Upgrade"), ("Upgrade", "tcp"))
 #: How a body ends: after this many bytes, with the last chunk, or when the connection closes.
 Framing = int | Literal["chunked", "close"]
 
@@ -61,10 +63,20 @@ class Request:
     #: None when the request has no body.
     framing: Framing | None
 
+    def _has_option(self, name: str) -> bool:
+        """Whether a `Connection` header lists `name` (lowercase)."""
+        options = ",".join(header_values(self.headers, "connection")).lower().split(",")
+        return name in (option.strip() for option in options)
+
     @property
     def keep_alive(self) -> bool:
-        options = ",".join(header_values(self.headers, "connection")).lower().split(",")
-        return self.http11 and "close" not in (option.strip() for option in options)
+        return self.http11 and not self._has_option("close")
+
+    @property
+    def upgrades(self) -> bool:
+        """Whether the client asks for a raw stream, with the headers of `UPGRADE`."""
+        protocols = [value.lower() for value in header_values(self.headers, "upgrade")]
+        return protocols == ["tcp"] and self._has_option("upgrade")
 
     @property
     def expects_continue(self) -> bool:
@@ -152,13 +164,17 @@ def encode_request(
     query: Iterable[tuple[str, str]] = (),
     headers: Iterable[tuple[str, str]] = (),
     body: bytes | None = None,
+    *,
+    upgrade: bool = False,
 ) -> bytes:
-    """A request to the daemon, for a connection that carries only this one."""
+    """A request to the daemon, for a connection that carries only this one. `upgrade` asks for a
+    raw stream."""
     target = quote(path, safe="/:@")
     encoded = urlencode(list(query))
     if encoded:
         target += f"?{encoded}"
-    lines = [("Host", "docker"), *headers, ("Connection", "close")]
+    connection = UPGRADE if upgrade else (("Connection", "close"),)
+    lines = [("Host", "docker"), *headers, *connection]
     if body is not None:
         lines.append(("Content-Length", str(len(body))))
     return _encode_head(f"{method} {target} HTTP/1.1", lines) + (body or b"")

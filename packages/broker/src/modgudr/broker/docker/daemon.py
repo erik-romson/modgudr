@@ -45,6 +45,10 @@ class DaemonError(Exception):
     """The daemon gave no usable answer. The message is for the client."""
 
 
+class UpgradeError(DaemonError):
+    """The daemon switched to a raw stream that the proxy did not ask for."""
+
+
 @contextmanager
 def _daemon_errors() -> Generator[None]:
     try:
@@ -87,17 +91,23 @@ class Upstream:
         self._reader = reader
         self._writer = writer
 
-    async def request(self, method: str, encoded: bytes) -> Response:
-        """Send a request made by `encode_request` and read the head of its answer."""
+    async def request(self, method: str, encoded: bytes, *, upgrade: bool = False) -> Response:
+        """Send a request made by `encode_request` and read the head of its answer. Only with
+        `upgrade` can that be a `101`."""
         with _daemon_errors():
             self._writer.write(encoded)
             await self._writer.drain()
             response = await read_response(self._reader, method)
         if response is None:
             raise DaemonError("the Docker daemon closed the connection")
-        if response.status < 200:
-            raise DaemonError(f"the Docker daemon answered {response.status}")
+        if response.status < 200 and not (upgrade and response.status == 101):
+            error = UpgradeError if response.status == 101 else DaemonError
+            raise error(f"the Docker daemon answered {response.status}")
         return response
+
+    def raw(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """The connection itself, for the stream after a `101`."""
+        return self._reader, self._writer
 
     async def body(self, response: Response) -> AsyncIterator[bytes]:
         with _daemon_errors():
