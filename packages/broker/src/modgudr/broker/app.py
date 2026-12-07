@@ -64,6 +64,7 @@ from ..spi import (
 )
 from .agent_session import AgentSessions, System, native_system
 from .audit import AuditUnavailable, AuditWriter, new_audit_id
+from .docker.credentials import RegistryCredentials
 from .docker.front import DockerFront
 from .docker.identity import SessionSource, load_install_id
 from .docker.model import check_profile
@@ -303,26 +304,25 @@ def build(config: BrokerConfig) -> Broker:
 
 def _check_store_config(config: BrokerConfig, policy: Policy, scheme: str) -> None:
     store = policy.company.store
-    bws = (
-        scheme == "bws"
-        or "bws" in store.stores
-        or any(
-            t.secret is not None and SecretRef.parse(t.secret).store == "bws"
-            for t in policy.targets.values()
-        )
-    )
+    refs = [
+        (f"target {t.name}", SecretRef.parse(t.secret))
+        for t in policy.targets.values()
+        if t.secret is not None
+    ]
+    if policy.docker is not None:
+        refs += [
+            (f"docker.registries.{registry}", SecretRef.parse(entry.secret))
+            for registry, entry in policy.docker.registries.items()
+        ]
+    bws = scheme == "bws" or "bws" in store.stores or any(ref.store == "bws" for _, ref in refs)
     if config.dev and bws:
         raise StartError("dev mode refuses the bws store: use the file store with --dev")
     if scheme == "file" and not config.dev:
         raise StartError("the file store is for development only; start with --dev")
-    for target in policy.targets.values():
-        if target.secret is None:
-            continue
-        ref = SecretRef.parse(target.secret)
+    for user, ref in refs:
         if ref.store != scheme:
             raise StartError(
-                f"target {target.name} uses the store {ref.store!r}, but the configured store "
-                f"is {scheme!r}"
+                f"{user} uses the store {ref.store!r}, but the configured store is {scheme!r}"
             )
 
 
@@ -505,6 +505,9 @@ class Broker:
                 peer_uid=config.peer_uid or peer_uid,
                 sessions=config.docker_sessions or self.agent_sessions,
                 install_id=config.docker_install_id or load_install_id(run_dir),
+                credentials=RegistryCredentials(
+                    policy=self.policy, secrets=self.secrets, check_session=self.check_session
+                ),
             )
             channels.append((Channel.DOCKER, config.docker_socket, self._docker.handle))
         for channel, path, handler in channels:

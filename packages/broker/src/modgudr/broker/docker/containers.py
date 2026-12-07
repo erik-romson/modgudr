@@ -127,6 +127,8 @@ class Allowed:
     audit: Mapping[str, object] = field(default_factory=dict[str, object])
     #: Makes the client's answer from the body of the daemon's 200 or 201.
     rewrite: Callable[[bytes], bytes] | None = None
+    #: The broker's own headers. They can hold a credential.
+    headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     @property
     def last(self) -> bool:

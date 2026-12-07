@@ -120,6 +120,16 @@ def select_profile(
     return matches[0], profiles[matches[0]]
 
 
+def listed_image(profiles: Mapping[str, Profile], wanted: ImageRef) -> ImageRef | None:
+    """The image that `wanted` means in whichever profile lists it, for the requests that choose no
+    profile: a pull and an image inspect. None when no profile lists it. Raises ProfileRefused when
+    the profiles give different digests for it."""
+    listed = [image for profile in profiles.values() for image in _listed(profile, wanted)]
+    if len({image.digest for image in listed}) > 1:
+        raise ProfileRefused(f"the profiles give more than one digest for the image {wanted}")
+    return listed[0] if listed else None
+
+
 def pinned_image(profile: Profile, image_ref: str) -> ImageRef:
     """The image of the profile that `image_ref` means. Raises ProfileRefused unless the profile
     gives exactly one digest for it."""

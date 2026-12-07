@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import time
 import tracemalloc
 import uuid
 
 import pytest
 
+from modgudr.broker.docker.credentials import registry_auth
 from modgudr.broker.scrub import REDACTED, CallScrubber, Scrubber
 
 R = REDACTED
@@ -165,6 +168,17 @@ def test_clear_drops_values() -> None:
     s.clear()
     assert len(s) == 0
     assert s.data("abcdefgh") == "abcdefgh"
+
+
+def test_registry_password_and_header_are_scrubbed() -> None:
+    s = Scrubber()
+    header = registry_auth("ci-reader", "hunter2", "registry.example.com", s)
+    assert json.loads(base64.urlsafe_b64decode(header)) == {
+        "username": "ci-reader",
+        "password": "hunter2",
+        "serveraddress": "registry.example.com",
+    }
+    assert s.error(f"X-Registry-Auth: {header}, hunter2") == f"X-Registry-Auth: {R}, {R}"
 
 
 def test_empty_secret_is_refused() -> None:

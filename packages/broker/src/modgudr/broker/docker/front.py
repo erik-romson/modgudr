@@ -18,8 +18,9 @@ from typing import cast
 
 from ..audit import AuditUnavailable, AuditWriter, new_audit_id
 from ..server import Channel, SupportsGetsockopt
-from . import containers, hijack
+from . import containers, hijack, pulls
 from .create import CreateContext, check_create, check_query
+from .credentials import RegistryCredentials
 from .daemon import (
     MIN_API,
     Daemon,
@@ -126,7 +127,7 @@ class _Call:
     body: bytes | None
     #: For a create.
     slot: Slot | None
-    #: For the endpoints of `containers.py`.
+    #: For the endpoints of `containers.py` and `pulls.py`.
     allowed: containers.Allowed | None
 
     @property
@@ -155,7 +156,9 @@ class DockerFront:
         peer_uid: Callable[[SupportsGetsockopt], int],
         sessions: SessionSource,
         install_id: str,
+        credentials: RegistryCredentials,
     ) -> None:
+        self._credentials = credentials
         self._policy = policy
         self._trust = trust
         self._target_hosts = target_hosts
@@ -234,6 +237,7 @@ class DockerFront:
             api, path = _split_version(request.path)
             fields.update(method=request.method, path=path, apiVersion=api)
             route = containers.route(request.method, path)
+            image = pulls.route(request.method, path)
             await self._audit.recover()
             session = self._check_peer(conn)
             if not request.expects_continue:
@@ -241,7 +245,7 @@ class DockerFront:
                 complete = True
             profiles = await self._profiles(session)
             await self._check_version(api, path)
-            if route is None and (request.method, path) not in ROUTES:
+            if route is None and image is None and (request.method, path) not in ROUTES:
                 message = f"{request.method} {path} is not allowed through docker.sock"
                 raise Refusal(403, "route", f"modgudr: {message}")
             if not complete:
@@ -260,6 +264,10 @@ class DockerFront:
                     profiles=profiles,
                 )
                 fields.update(allowed.audit)
+            elif image is not None:
+                allowed = await pulls.allow(
+                    image, request, profiles=profiles, credentials=self._credentials
+                )
             elif path == CREATE:
                 slot = await self._check_create(session, profiles, request, body)
             await self._audit.decision(audit_id, **fields)
@@ -473,6 +481,8 @@ def _encode(call: _Call) -> bytes:
     if built is not None:
         headers.append(("Content-Type", "application/json"))
         body = json.dumps(built).encode("ascii")
+    if allowed is not None:
+        headers.extend(allowed.headers)
     prefix = "" if call.api is None else f"/v{call.api}"
     upgrade = allowed is not None and allowed.hijacks
     return encode_request(request.method, prefix + target, query, headers, body, upgrade=upgrade)
