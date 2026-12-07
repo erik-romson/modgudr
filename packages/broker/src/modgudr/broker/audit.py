@@ -40,6 +40,7 @@ LIFECYCLE_TYPES = frozenset(
         "audit.probe",
         "trust",
         "docker.resource",
+        "docker.session",
     }
 )
 

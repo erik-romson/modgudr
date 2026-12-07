@@ -42,6 +42,7 @@ from tests.support.brokerfx import (
     wait_for,
     write_file,
 )
+from tests.support.dockerfx import FakeDaemon, Message
 from tests.support.dockerpolicyfx import make_docker_env
 from tests.support.sandbox import BIND_BLOCKED, REASON
 
@@ -314,6 +315,26 @@ async def test_shutdown_closes_an_idle_docker_connection(shortdir: Path) -> None
     await asyncio.wait_for(broker.shutdown(), 4)
     assert await asyncio.wait_for(reader.read(), 5) == b""
     writer.close()
+
+
+async def test_a_silent_docker_daemon_does_not_hold_up_the_watchdog(shortdir: Path) -> None:
+    env = make_docker_env(shortdir, watchdog_interval=0.05)
+    asked = asyncio.Event()
+
+    async def silent(
+        request: Message, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        asked.set()
+        await reader.read()
+
+    async with FakeDaemon(env.config.user_home / "docker.sock").running() as fake:
+        fake.on("GET", "/containers/json", silent)
+        async with running(env):
+            await asyncio.wait_for(asked.wait(), 5)
+            env.agent_socket.unlink()
+            await wait_for(env.agent_socket.exists, timeout=3)
+    # The pass that never got its answer was not started again, and shutdown ended it.
+    assert len(fake.requests) == 1
 
 
 def test_the_install_id_is_created_once(shortdir: Path) -> None:

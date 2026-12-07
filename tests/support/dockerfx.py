@@ -229,6 +229,8 @@ class FakeEngine:
     #: The error the daemon answers a create with, by path: the status and the message.
     errors: dict[str, tuple[int, str]] = field(default_factory=dict[str, tuple[int, str]])
     refuse: Refuse | None = None
+    #: Awaited before a workload is created: the daemon takes that long.
+    before_workload: Callable[[], Awaitable[object]] | None = None
     #: What `add` put there. A removal leaves it, so that a test can ask again.
     _added: set[str] = field(default_factory=set[str])
     #: How many ids and host ports were given out.
@@ -331,6 +333,9 @@ class FakeEngine:
             request: Message, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
         ) -> None:
             body = json.loads(request.body)
+            role = body.get("Labels", {}).get("modgudr.role")
+            if role == "workload" and self.before_workload is not None:
+                await self.before_workload()
             refused = self.errors.get(path)
             if refused is None and self.refuse is not None:
                 refused = self.refuse(path, body)

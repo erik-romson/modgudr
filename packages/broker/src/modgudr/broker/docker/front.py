@@ -19,6 +19,7 @@ from typing import cast
 from ..audit import AuditUnavailable, AuditWriter, new_audit_id
 from ..server import Channel, SupportsGetsockopt
 from . import containers, hijack, pulls
+from .cleanup import Cleanup
 from .create import CreateContext, check_create, check_query
 from .credentials import RegistryCredentials
 from .daemon import (
@@ -181,21 +182,60 @@ class DockerFront:
             exit_hosts=exit_hosts,
         )
         self._execs = Execs()
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._cleanup = Cleanup(
+            daemon=self._daemon,
+            audit=audit,
+            resources=self._resources,
+            sessions=sessions,
+            install_id=install_id,
+            disconnect=self._disconnect,
+        )
+        self._cleaning: asyncio.Task[None] | None = None
+        #: The open connections, each with its session's key.
+        self._connections: dict[asyncio.Task[None], str | None] = {}
+
+    def clean_up(self) -> None:
+        """Start a pass of the cleanup, unless one still runs. It is a task of its own, so that a
+        daemon that is slow to answer does not hold up the caller."""
+        if self._cleaning is None or self._cleaning.done():
+            self._cleaning = asyncio.create_task(self._clean())
 
     def close(self) -> set[asyncio.Task[None]]:
-        """End every connection. Returns the tasks that still write their last records."""
-        for task in self._tasks:
+        """End every connection and the cleanup. Returns the tasks that still write their last
+        records."""
+        tasks = set(self._connections)
+        if self._cleaning is not None and not self._cleaning.done():
+            tasks.add(self._cleaning)
+        for task in tasks:
             task.cancel()
-        return set(self._tasks)
+        return tasks
+
+    async def _clean(self) -> None:
+        try:
+            await self._cleanup.run()
+        except DaemonError:
+            # The next pass tries again.
+            pass
+        except Exception as exc:
+            log.warning("the docker cleanup failed: %s: %s", type(exc).__name__, exc)
+
+    async def _disconnect(self, key: str) -> None:
+        """Close the connections of the session with this key."""
+        tasks = [task for task, owner in self._connections.items() if owner == key]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
 
     async def handle(
         self, channel: Channel, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         task = cast("asyncio.Task[None]", asyncio.current_task())
-        self._tasks.add(task)
+        self._connections[task] = None
         try:
             conn = self._accept(reader, writer)
+            if conn.session is not None:
+                self._connections[task] = conn.session.key
             while await self._serve(conn):
                 pass
         except asyncio.CancelledError:
@@ -208,7 +248,7 @@ class DockerFront:
         except Exception as exc:
             log.warning("connection on %s failed: %s: %s", channel.value, type(exc).__name__, exc)
         finally:
-            self._tasks.discard(task)
+            del self._connections[task]
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
@@ -456,7 +496,9 @@ class DockerFront:
             else:
                 record["endCause"] = "session-end"
         except asyncio.CancelledError:
-            record["endCause"] = "shutdown"
+            # The broker stops, or the cleanup closes the connections of an ended session.
+            alive = self._sessions.alive(call.session.key)
+            record["endCause"] = "shutdown" if alive else "session-end"
             raise
         finally:
             stream.cancel()

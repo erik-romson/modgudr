@@ -38,7 +38,7 @@ class Port(BaseModel):
 
 
 class Listed(BaseModel):
-    """A container in the daemon's list."""
+    """A container in the daemon's list, or a network, which has no state and no ports."""
 
     Id: str
     Labels: dict[str, str] | None = None
@@ -106,6 +106,14 @@ async def labelled_containers(daemon: Daemon, wanted: Mapping[str, str]) -> list
     query = [("all", "1"), label_filter(wanted)]
     found = parse_answer(_LISTED, await daemon.call("GET", "/containers/json", query))
     return [container for container in found if _carries(container.Labels, wanted)]
+
+
+async def labelled_networks(daemon: Daemon, wanted: Mapping[str, str]) -> list[Listed]:
+    """The networks that carry all of these labels, with their ids and labels. Raises
+    DaemonError."""
+    content = await daemon.call("GET", "/networks", [label_filter(wanted)])
+    found = parse_answer(_LISTED, content)
+    return [network for network in found if _carries(network.Labels, wanted)]
 
 
 async def ingress_forwarders(

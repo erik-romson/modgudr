@@ -1080,8 +1080,9 @@ class Broker:
         return self._isolation
 
     async def _watch(self) -> None:
-        """Every few seconds: rebind a deleted socket file, re-check isolation, and check the
-        session's deadlines (the timer of M7)."""
+        """Every few seconds: rebind a deleted socket file, re-check isolation, check the
+        session's deadlines (the timer of M7), and remove what ended agent sessions left on the
+        Docker daemon."""
         while True:
             await asyncio.sleep(self.config.watchdog_interval)
             for server in self._servers:
@@ -1101,6 +1102,8 @@ class Broker:
                     self._warn(f"{server.path} was replaced by another file; not touching it")
             await self.check_isolation()
             await self.check_session()
+            if self._docker is not None:
+                self._docker.clean_up()
 
     # --- shutdown ---------------------------------------------------------------------------
 

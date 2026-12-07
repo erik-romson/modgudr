@@ -6,7 +6,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import secrets
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, Collection, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from ipaddress import IPv4Network, IPv6Network
 
@@ -149,15 +150,38 @@ class Resources:
         #: By session key.
         self._sessions: dict[str, _SessionState] = {}
 
-    def _state(self, session: AgentSession) -> _SessionState:
-        return self._sessions.setdefault(session.key, _SessionState())
+    def _state(self, key: str) -> _SessionState:
+        return self._sessions.setdefault(key, _SessionState())
+
+    # --- for the cleanup --------------------------------------------------------------------
+
+    @asynccontextmanager
+    async def held(self, key: str) -> AsyncGenerator[set[str]]:
+        """Keep the creates of the session with this key from making anything. Yields the aliases
+        of those the daemon has not answered yet."""
+        state = self._state(key)
+        async with state.lock:
+            # A create answered from here on is in this set or in the daemon's list.
+            yield set(state.in_flight)
+
+    async def remove(self, resource: Resource, audit_id: str) -> bool:
+        """Remove a container or a network. False when it is still there."""
+        try:
+            await self._remove(resource, audit_id)
+        except DaemonError:
+            return False
+        return True
+
+    def forget(self, key: str) -> None:
+        """The session with this key has ended and nothing of it is left."""
+        self._sessions.pop(key, None)
 
     # --- the slots --------------------------------------------------------------------------
 
     async def reserve(self, session: AgentSession, plan: CreatePlan) -> Slot:
         """A slot for one more container. Raises Refusal when the session has its maximum, and
         DaemonError."""
-        state = self._state(session)
+        state = self._state(session.key)
         async with state.lock:
             # Taken before the daemon is asked: a create it answers meanwhile is in one of the two.
             taken = set(state.in_flight)
@@ -199,7 +223,7 @@ class Resources:
         )
         work = _Work(slot, place, audit_id)
         # Until the lock is free, no other create can use what a failure removes.
-        async with self._state(session).lock:
+        async with self._state(session.key).lock:
             try:
                 await self._ensure_networks(work)
                 await self._ensure_egress(work)
@@ -216,7 +240,7 @@ class Resources:
     async def start_forwarders(self, session: AgentSession, workload: OwnedContainer) -> None:
         """Start the forwarders of a workload that do not run, as after a restart of Docker.
         Raises DaemonError."""
-        async with self._state(session).lock:
+        async with self._state(session.key).lock:
             found = await self._of_profile(session, workload.profile)
             for role in (labels.EXIT, labels.DOOR, labels.INGRESS):
                 for container in found:
