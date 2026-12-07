@@ -133,8 +133,8 @@ def test_main_reads_the_input_and_writes_the_result(shortdir: Path) -> None:
 
 
 @contextmanager
-def answering(path: Path, status: str) -> Iterator[list[bytes]]:
-    """A socket that answers one request with `status`; yields the requests it got."""
+def answering(path: Path, status: str, body: bytes = b"") -> Iterator[list[bytes]]:
+    """A socket that answers one request with `status` and `body`; yields the requests it got."""
     got: list[bytes] = []
     with listening(path) as server:
         server.settimeout(5)
@@ -143,7 +143,8 @@ def answering(path: Path, status: str) -> Iterator[list[bytes]]:
             conn, _ = server.accept()
             with conn:
                 got.append(conn.recv(4096))
-                conn.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode())
+                head = f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n"
+                conn.sendall(head.encode() + body)
 
         thread = threading.Thread(target=serve)
         thread.start()
@@ -164,6 +165,31 @@ def test_docker_sock_is_reachable_only_when_ping_answers_200(
     with answering(path, status) as got:
         assert results(spec)[probe.DOCKER_SOCKET] == expected
     assert got[0].startswith(b"GET /_ping HTTP/1.1\r\n")
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            "modgudr: no Docker profiles apply to `/private/tmp/work` (looked for a scope "
+            "listing it and for `/private/tmp/work/.modgudr/docker.yaml`)",
+            probe.REACHABLE,
+        ),
+        (
+            "modgudr: no Claude Code session was found for this connection; "
+            "see `modgudr doctor --agent claude`",
+            probe.BLOCKED,
+        ),
+    ],
+)
+def test_docker_sock_is_reachable_when_the_broker_has_no_profiles_for_the_session(
+    shortdir: Path, message: str, expected: str
+) -> None:
+    path = shortdir / "docker.sock"
+    spec = spec_for(shortdir, dockerSocket=str(path), daemonSockets=[])
+    body = json.dumps({"message": message}).encode() + b"\n"
+    with answering(path, "403 Forbidden", body):
+        assert results(spec)[probe.DOCKER_SOCKET] == expected
 
 
 def test_daemon_sockets_are_probed_with_a_connect(shortdir: Path) -> None:

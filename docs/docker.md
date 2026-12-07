@@ -101,8 +101,9 @@ credential is never passed on.
 3. Start a new Claude Code session in a directory that has profiles, and run `docker version`.
 
 `modgudr doctor` fails when `docker.sock` is missing. `modgudr doctor --agent claude` starts its
-probe session in a new temporary directory, where no profile applies, so in this version its
-`docker.sock` line is FAIL with a 403. This is read from the code and was not tried.
+probe session in a new temporary directory, where no profile applies. Its `docker.sock` line is OK
+when `_ping` answers 200, or 403 `modgudr: no Docker profiles apply to ...`: the broker answered
+through the sandbox and recognised the session. Any other answer is FAIL.
 
 ## Profiles
 
@@ -168,10 +169,10 @@ takes the connection and looks the name up at every connect. IPv4 only. These ad
 - the addresses of the `deniedHosts` names without a wildcard and, unless `egressToTargets`, of the
   targets' hosts.
 
-**A `deniedHosts` wildcard is a check on names only.** An allowed name that resolves to an address
-of that domain is refused only when `deniedCidrs` lists the address. A target host that is itself a
-wildcard (`*.azmk8s.io`, added for `kubectl` targets) is not checked at all: list it in
-`deniedHosts`, and its addresses in `deniedCidrs`.
+**A wildcard is a check on names only**, in `deniedHosts` and in a target host (`*.azmk8s.io`, added
+for `kubectl` targets; checked unless `egressToTargets`). No egress entry may name a host under it,
+but an allowed name that resolves to an address of that domain is refused only when `deniedCidrs`
+lists the address.
 
 The forwarder that dials out logs each connection and why it refused one. Read it in your own
 terminal: `docker ps -a --filter label=modgudr.role=exit`, then `docker logs`.

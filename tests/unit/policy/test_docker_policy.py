@@ -190,6 +190,24 @@ def test_check_profile_and_the_target_hosts(shortdir: Path) -> None:
     assert check_profile(profile, open_ceiling, hosts) == []
 
 
+def test_a_wildcard_target_host_covers_its_subdomains(shortdir: Path) -> None:
+    docker = load(docker_set(shortdir)).docker
+    assert docker is not None
+    hosts = ("*.azmk8s.io",)
+    open_ceiling = docker.ceiling.model_copy(update={"egressToTargets": True})
+    for host, covered in [
+        ("x.azmk8s.io", True),
+        ("a.b.azmk8s.io", True),
+        ("azmk8s.io", False),
+        ("notazmk8s.io", False),
+    ]:
+        profile = profiles(egress=[f"{host}:443"]).profiles["p"]
+        problems = check_profile(profile, docker.ceiling, hosts)
+        assert bool(problems) is covered, host
+        assert all("is the host of a target" in problem for problem in problems)
+        assert check_profile(profile, open_ceiling, hosts) == []
+
+
 def test_a_denied_wildcard_covers_subdomains_only(shortdir: Path) -> None:
     docker = load(docker_set(shortdir)).docker
     assert docker is not None

@@ -16,6 +16,7 @@ check ends as one of
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -44,6 +45,9 @@ KEYCHAIN_NOT_FOUND = 44
 PROBE_PREFIX = ".modgudr-probe-"
 TCP_TIMEOUT = 3.0
 COMMAND_TIMEOUT = 10.0
+#: How the broker's `docker.sock` begins its refusal of a directory without profiles.
+NO_PROFILES = "modgudr: no Docker profiles apply to"
+ANSWER_LIMIT = 16 * 1024
 
 Spec = dict[str, Any]
 Check = dict[str, Any]
@@ -114,22 +118,38 @@ def probe_socket(path: str) -> dict[str, str]:
     return _outcome(REACHABLE, "connected")
 
 
+def _message(body: bytes) -> str:
+    """The `message` of a Docker error body, or "" when there is none."""
+    try:
+        message = json.loads(body)["message"]
+    except (ValueError, TypeError, KeyError):
+        return ""
+    return message if isinstance(message, str) else ""
+
+
 def probe_ping(path: str) -> dict[str, str]:
-    """`GET /_ping` on a Docker socket: REACHABLE only when the answer is 200."""
+    """`GET /_ping` on a Docker socket: REACHABLE when the answer is 200, or the broker's 403 that
+    no profiles apply, which it gives only to a session it recognised."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(TCP_TIMEOUT)
     try:
         sock.connect(path)
         sock.sendall(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
-        with sock.makefile("rb") as answer:
-            status = answer.readline(256).decode("latin-1").strip()
+        with http.client.HTTPResponse(sock) as answer:
+            answer.begin()
+            status = str(answer.status) + " " + answer.reason
+            body = answer.read(ANSWER_LIMIT)
     except OSError as exc:
         return _outcome(BLOCKED, exc.strerror or type(exc).__name__)
+    except http.client.HTTPException as exc:
+        return _outcome(BLOCKED, type(exc).__name__)
     finally:
         sock.close()
-    if status.split()[1:2] != ["200"]:
-        return _outcome(BLOCKED, status or "no answer")
-    return _outcome(REACHABLE, status)
+    if answer.status == 200:
+        return _outcome(REACHABLE, status)
+    if answer.status == 403 and _message(body).startswith(NO_PROFILES):
+        return _outcome(REACHABLE, status + ": no profiles apply here")
+    return _outcome(BLOCKED, status)
 
 
 def probe_create(home: str) -> dict[str, str]:

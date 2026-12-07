@@ -222,7 +222,7 @@ def check_profile(
         for pattern in ceiling.deniedHosts:
             if _host_matches(pattern, entry.host):
                 problems.append(f"egress: {entry} is denied by the company's {pattern!r}")
-        if entry.host in targets:
+        if any(_host_matches(target, entry.host) for target in targets):
             problems.append(
                 f"egress: {entry} is the host of a target; "
                 "the company's docker.egressToTargets is false"
