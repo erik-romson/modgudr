@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -18,6 +19,7 @@ import pytest
 
 from modgudr.broker import daemon
 from modgudr.broker.app import Broker, BrokerConfig, build
+from modgudr.broker.docker.identity import INSTALL_ID_FILE, load_install_id
 from modgudr.broker.server import (
     MAX_SOCKET_PATH_BYTES,
     StartError,
@@ -40,6 +42,7 @@ from tests.support.brokerfx import (
     wait_for,
     write_file,
 )
+from tests.support.dockerpolicyfx import make_docker_env
 from tests.support.sandbox import BIND_BLOCKED, REASON
 
 
@@ -257,7 +260,7 @@ scopes:
 
 
 async def test_egress_to_a_target_host_refuses_start(shortdir: Path) -> None:
-    env = make_env(shortdir, company=COMPANY + DOCKER_CEILING)
+    env = make_env(shortdir, company=COMPANY + DOCKER_CEILING, platform="darwin")
     write_file(env.policy_dir / "51-docker.yaml", DOCKER_USER)
     broker = build(env.config)
     with pytest.raises(StartError, match="the policy cannot be loaded") as info:
@@ -268,12 +271,63 @@ async def test_egress_to_a_target_host_refuses_start(shortdir: Path) -> None:
 
 async def test_egress_to_targets_may_be_allowed(shortdir: Path) -> None:
     company = COMPANY + DOCKER_CEILING + "  egressToTargets: true\n"
-    env = make_env(shortdir, company=company)
+    env = make_env(shortdir, company=company, platform="darwin")
     write_file(env.policy_dir / "51-docker.yaml", DOCKER_USER)
     async with running(env) as broker:
         docker = broker.policy.docker
         assert docker is not None
         assert docker.daemon == env.config.user_home / "docker.sock"
+
+
+async def test_the_docker_socket_sits_beside_the_agent_socket(shortdir: Path) -> None:
+    env = make_docker_env(shortdir)
+    path = env.agent_socket.parent / "docker.sock"
+    async with running(env):
+        st = os.lstat(path)
+        assert stat.S_ISSOCK(st.st_mode)
+        assert stat.S_IMODE(st.st_mode) == 0o600
+    assert not path.exists()
+
+
+async def test_without_a_docker_policy_there_is_no_docker_socket(shortdir: Path) -> None:
+    env = make_env(shortdir)
+    async with running(env):
+        assert not env.config.docker_socket.exists()
+        assert not (env.home / "run" / INSTALL_ID_FILE).exists()
+
+
+async def test_the_docker_front_refuses_to_start_on_linux(shortdir: Path) -> None:
+    env = make_docker_env(shortdir, platform="linux")
+    message = "the Docker front runs on macOS only in this version"
+    with pytest.raises(StartError, match=message):
+        await build(env.config).start()
+    assert not env.agent_socket.exists()
+    assert not env.config.docker_socket.exists()
+
+
+async def test_shutdown_closes_an_idle_docker_connection(shortdir: Path) -> None:
+    env = make_docker_env(shortdir)
+    broker = build(env.config)
+    await broker.start()
+    reader, writer = await asyncio.open_unix_connection(os.fspath(env.config.docker_socket))
+    await asyncio.sleep(0.05)
+    await asyncio.wait_for(broker.shutdown(), 4)
+    assert await asyncio.wait_for(reader.read(), 5) == b""
+    writer.close()
+
+
+def test_the_install_id_is_created_once(shortdir: Path) -> None:
+    first = load_install_id(shortdir)
+    assert re.fullmatch(r"[0-9a-f]{32}", first)
+    assert stat.S_IMODE((shortdir / INSTALL_ID_FILE).stat().st_mode) == 0o600
+    assert load_install_id(shortdir) == first
+
+
+@pytest.mark.parametrize("content", ["", "0" * 31, "0" * 33, "G" * 32])
+def test_an_unusable_install_id_refuses_start(shortdir: Path, content: str) -> None:
+    (shortdir / INSTALL_ID_FILE).write_text(content)
+    with pytest.raises(StartError, match="does not hold 32 hex characters"):
+        load_install_id(shortdir)
 
 
 def test_without_dev_the_company_file_must_be_root_owned(shortdir: Path) -> None:

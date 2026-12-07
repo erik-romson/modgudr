@@ -44,6 +44,7 @@ class StartError(Exception):
 class Channel(StrEnum):
     AGENT = "agent"
     HUMAN = "human"
+    DOCKER = "docker"
 
 
 class StatLike(Protocol):
@@ -228,7 +229,7 @@ Handler = Callable[[Channel, asyncio.StreamReader, asyncio.StreamWriter], Awaita
 
 
 class ChannelServer:
-    """One listening socket (`agent.sock` or `human.sock`) and its asyncio server."""
+    """One listening socket (`agent.sock`, `human.sock` or `docker.sock`) and its server."""
 
     def __init__(self, channel: Channel, path: Path, handler: Handler) -> None:
         self.channel = channel

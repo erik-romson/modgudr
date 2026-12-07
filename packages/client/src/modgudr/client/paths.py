@@ -9,6 +9,8 @@ from pathlib import Path
 from modgudr.client.errors import UsageError
 
 MAX_SOCKET_PATH_BYTES = 103
+#: The Docker front's socket, beside `agent.sock`.
+DOCKER_SOCKET = "docker.sock"
 
 
 def _check_length(path: Path) -> Path:
@@ -63,6 +65,18 @@ def agent_socket(
         user = os.getuid() if uid is None else uid
         return _check_length(Path(f"/tmp/modgudr-{user}") / "agent.sock")
     raise UsageError(f"unsupported platform {system!r}; supported: darwin, linux")
+
+
+def docker_socket(
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    uid: int | None = None,
+    home_dir: str | None = None,
+) -> Path:
+    """The path of `docker.sock`: beside `agent.sock`."""
+    agent = agent_socket(env=env, platform=platform, uid=uid, home_dir=home_dir)
+    return _check_length(agent.parent / DOCKER_SOCKET)
 
 
 def human_socket(

@@ -1,6 +1,6 @@
 """A broker environment whose policy enables docker, and project directories with a project file.
 
-No daemon is needed: nothing here contacts one.
+Nothing here needs or contacts a daemon.
 """
 
 from __future__ import annotations
@@ -34,10 +34,15 @@ profiles:
 """
 
 
-def make_docker_env(root: Path, *, scoped: Sequence[Path] = ()) -> BrokerEnv:
-    """`make_env` with docker enabled; the `scoped` directories get the profile `shared`."""
-    env = make_env(root, company=DOCKER_COMPANY)
-    user = "docker:\n  daemon: ~/docker.sock\n"
+def make_docker_env(
+    root: Path, *, scoped: Sequence[Path] = (), daemon: str = "~/docker.sock", **overrides: object
+) -> BrokerEnv:
+    """`make_env` with docker enabled; the `scoped` directories get the profile `shared`.
+
+    The platform is `darwin` wherever the tests run: elsewhere the broker refuses to start.
+    """
+    env = make_env(root, company=DOCKER_COMPANY, **{"platform": "darwin", **overrides})
+    user = f"docker:\n  daemon: {json.dumps(daemon)}\n"
     if scoped:
         paths = json.dumps([str(path) for path in scoped])
         user += (

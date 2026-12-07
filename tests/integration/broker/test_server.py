@@ -40,6 +40,7 @@ from tests.support.brokerfx import (
     write_file,
     write_secrets,
 )
+from tests.support.dockerpolicyfx import make_docker_env
 
 
 @pytest.fixture
@@ -82,6 +83,19 @@ async def test_status_json_has_the_isolation_facts(env: BrokerEnv, broker: Broke
     files = policy["files"]
     assert [f["name"] for f in files] == ["00-company.yaml", "50-targets.yaml"]
     assert all(f["uid"] == os.getuid() for f in files)
+
+
+async def test_status_names_the_docker_socket_only_with_the_front(
+    env: BrokerEnv, broker: Broker, shortdir: Path
+) -> None:
+    assert "dockerSocket" not in result_data(await call(env.agent_socket, "status"))
+    other = shortdir / "d"
+    other.mkdir()
+    docker_env = make_docker_env(other)
+    async with running(docker_env):
+        data = result_data(await call(docker_env.agent_socket, "status"))
+    parent = os.path.realpath(docker_env.agent_socket.parent)
+    assert data["dockerSocket"] == f"{parent}/docker.sock"
 
 
 async def test_status_works_on_both_channels(env: BrokerEnv, broker: Broker) -> None:

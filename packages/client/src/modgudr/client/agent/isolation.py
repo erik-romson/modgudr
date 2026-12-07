@@ -123,6 +123,8 @@ class Facts:
     human_socket: str
     #: Every statically known target destination host, plus the Azure hosts for kubectl.
     deny_hosts: tuple[str, ...] = ()
+    #: None when the broker has no Docker front.
+    docker_socket: str | None = None
 
     def __post_init__(self) -> None:
         if self.platform not in PLATFORMS:
@@ -131,13 +133,16 @@ class Facts:
             )
 
     def to_json(self) -> dict[str, object]:
-        return {
+        data: dict[str, object] = {
             "platform": self.platform,
             "home": self.home,
             "agentSocket": self.agent_socket,
             "humanSocket": self.human_socket,
             "denyHosts": list(self.deny_hosts),
         }
+        if self.docker_socket is not None:
+            data["dockerSocket"] = self.docker_socket
+        return data
 
     @classmethod
     def from_json(cls, data: Mapping[str, object]) -> Facts:
@@ -154,12 +159,16 @@ class Facts:
         host_list = cast("list[object]", hosts)
         if not all(isinstance(h, str) for h in host_list):
             raise ValueError("status has a malformed 'denyHosts'")
+        docker_socket = data.get("dockerSocket")
+        if "dockerSocket" in data and not (isinstance(docker_socket, str) and docker_socket):
+            raise ValueError("status has a malformed 'dockerSocket'")
         return cls(
             platform=values["platform"],
             home=values["home"],
             agent_socket=values["agentSocket"],
             human_socket=values["humanSocket"],
             deny_hosts=tuple(cast("list[str]", host_list)),
+            docker_socket=cast("str | None", docker_socket),
         )
 
 

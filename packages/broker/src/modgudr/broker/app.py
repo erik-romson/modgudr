@@ -64,6 +64,8 @@ from ..spi import (
 )
 from .agent_session import AgentSessions, System, native_system
 from .audit import AuditUnavailable, AuditWriter, new_audit_id
+from .docker.front import DockerFront
+from .docker.identity import SessionSource, load_install_id
 from .docker.model import check_profile
 from .docker.trust import TrustStore
 from .engine.decide import Scope, decide, scope_for
@@ -90,6 +92,7 @@ from .server import (
     LOCK_FILE,
     Channel,
     ChannelServer,
+    Handler,
     StartError,
     SupportsGetsockopt,
     acquire_lock,
@@ -162,11 +165,20 @@ class BrokerConfig:
     policy_fstat: Fstat | None = None
     #: `LANG` and `LC_*` of the broker's environment, for children that get a locale (`az`, M18).
     locale: Mapping[str, str] = field(default_factory=dict[str, str])
+    #: Test seams of the Docker front: whose session a connection is (None means
+    #: `Broker.agent_sessions`), and the install id (None means the one in the run directory).
+    docker_sessions: SessionSource | None = None
+    docker_install_id: str | None = None
 
     @property
     def human_socket(self) -> Path:
         """`$MODGUDR_HOME/run/human.sock` on both platforms (M1)."""
         return self.home / "run" / "human.sock"
+
+    @property
+    def docker_socket(self) -> Path:
+        """Beside `agent.sock`; opened only when the policy has `docker:`."""
+        return self.agent_socket.parent / paths.DOCKER_SOCKET
 
     def settings_paths(self) -> tuple[Path, Path]:
         base, dropin = settings_locations(self.platform)
@@ -331,7 +343,7 @@ def deny_hosts(targets: Mapping[str, tuple[str, tuple[Destination, ...]]]) -> tu
 
 
 class Broker:
-    """A broker that can serve both channels and shut down."""
+    """A broker that can serve its channels and shut down."""
 
     def __init__(
         self,
@@ -369,6 +381,7 @@ class Broker:
         self._store: SecretStore | None = None
         self._secrets: SecretService | None = None
         self._trust: TrustStore | None = None
+        self._docker: DockerFront | None = None
         #: The credential providers the targets name, created at start (M18).
         self.providers: dict[str, CredentialProvider] = {}
         self._unlocking = asyncio.Lock()
@@ -430,6 +443,9 @@ class Broker:
         config = self.config
         if config.dev:
             print(DEV_BANNER, file=config.stderr or sys.stderr)
+        docker = self.policy.docker
+        if docker is not None and config.platform != "darwin":
+            raise StartError("the Docker front runs on macOS only in this version")
         check_socket_path(config.agent_socket)
         check_socket_path(config.human_socket)
         ensure_private_dir(config.home, uid=self.uid, warn=self._warn)
@@ -439,8 +455,11 @@ class Broker:
         home = Path(os.path.realpath(config.home))
         agent = Path(os.path.realpath(config.agent_socket.parent)) / config.agent_socket.name
         human = Path(os.path.realpath(run_dir)) / config.human_socket.name
+        docker_socket = agent.parent / config.docker_socket.name
         check_socket_path(agent)
         check_socket_path(human)
+        if docker is not None:
+            check_socket_path(docker_socket)
         self._store = self._make_store(home)
         self._trust = TrustStore(home, uid=self.uid, warn=self._warn)
         self.providers = self._make_providers(home)
@@ -465,17 +484,31 @@ class Broker:
             deny_hosts=deny_hosts(
                 {n: (t.config.type, t.destinations) for n, t in self.targets.items()}
             ),
+            docker_socket=None if docker is None else str(docker_socket),
         )
         self._check_docker_profiles(self._facts.deny_hosts)
         self._recheck_isolation()
         self.audit.set_stamp(isolation=self._isolation.label)
-        # BOUND: the lock first, then both sockets.
+        # BOUND: the lock first, then the sockets.
         self._lock_fd = acquire_lock(run_dir / LOCK_FILE)
-        for channel, path in (
-            (Channel.AGENT, config.agent_socket),
-            (Channel.HUMAN, config.human_socket),
-        ):
-            server = ChannelServer(channel, path, self._handle)
+        channels: list[tuple[Channel, Path, Handler]] = [
+            (Channel.AGENT, config.agent_socket, self._handle),
+            (Channel.HUMAN, config.human_socket, self._handle),
+        ]
+        if docker is not None:
+            self._docker = DockerFront(
+                policy=docker,
+                trust=self.trust,
+                target_hosts=self.facts.deny_hosts,
+                audit=self.audit,
+                uid=self.uid,
+                peer_uid=config.peer_uid or peer_uid,
+                sessions=config.docker_sessions or self.agent_sessions,
+                install_id=config.docker_install_id or load_install_id(run_dir),
+            )
+            channels.append((Channel.DOCKER, config.docker_socket, self._docker.handle))
+        for channel, path, handler in channels:
+            server = ChannelServer(channel, path, handler)
             self._servers.append(server)
             await server.open(uid=self.uid)
         started = await self.audit.event("broker.start", None, **self._start_record())
@@ -1092,6 +1125,8 @@ class Broker:
             if conn.phase == "reading":
                 task.cancel()
         pending = set(self._conns)
+        if self._docker is not None:
+            pending |= self._docker.close()
         if pending:
             await asyncio.wait(pending, timeout=SHUTDOWN_GRACE)
         for server in self._servers:

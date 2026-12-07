@@ -10,6 +10,7 @@ import copy
 import json
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -545,6 +546,17 @@ def test_facts_round_trip_through_status_json(layout: Layout) -> None:
     assert Facts.from_json(json.loads(json.dumps(data))) == layout.facts
     with pytest.raises(ValueError, match="home"):
         Facts.from_json({k: v for k, v in data.items() if k != "home"})
+
+
+def test_the_docker_socket_fact_is_optional(layout: Layout) -> None:
+    assert Facts.from_json(layout.facts.to_json()).docker_socket is None
+    with_front = replace(layout.facts, docker_socket="/c/run/docker.sock")
+    data = with_front.to_json()
+    assert data["dockerSocket"] == "/c/run/docker.sock"
+    assert Facts.from_json(json.loads(json.dumps(data))) == with_front
+    for malformed in ("", None, 1):
+        with pytest.raises(ValueError, match="dockerSocket"):
+            Facts.from_json({**data, "dockerSocket": malformed})
 
 
 def test_unsupported_platform_is_refused() -> None:

@@ -99,6 +99,17 @@ async def test_trust_is_a_lifecycle_record(audit: AuditWriter, shortdir: Path) -
     assert (record["sha256"], record["previous"]) == (None, "0" * 64)
 
 
+async def test_a_docker_request_without_an_answer_is_a_failed_record(
+    audit: AuditWriter, shortdir: Path
+) -> None:
+    assert await audit.event(
+        "failed", "a-1", channel="docker", op="docker", apiVersion=None, layer="docker", status=502
+    )
+    record = read(shortdir / "audit")[0]
+    assert (record["type"], record["channel"], record["status"]) == ("failed", "docker", 502)
+    assert record["apiVersion"] is None
+
+
 async def test_reserved_fields_cannot_be_overridden(audit: AuditWriter) -> None:
     with pytest.raises(AuditUnavailable):
         await audit.decision("a-1", ts="yesterday")

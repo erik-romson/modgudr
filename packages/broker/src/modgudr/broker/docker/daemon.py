@@ -1,0 +1,126 @@
+"""The connections to the Docker daemon, and the API version it and the proxy share."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+from collections.abc import AsyncGenerator, AsyncIterator, Generator
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+
+from .http import (
+    Headers,
+    HttpError,
+    Response,
+    encode_request,
+    header_values,
+    iter_body,
+    read_response,
+)
+
+Version = tuple[int, int]
+
+#: The API versions clients may use. The broker's own calls use the oldest.
+MIN_API: Version = (1, 44)
+MAX_API: Version = (1, 57)
+
+_VERSION = re.compile(r"(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})")
+
+
+def parse_version(text: str) -> Version | None:
+    match = _VERSION.fullmatch(text)
+    return None if match is None else (int(match[1]), int(match[2]))
+
+
+def format_version(version: Version) -> str:
+    return f"{version[0]}.{version[1]}"
+
+
+class DaemonError(Exception):
+    """The daemon gave no usable answer. The message is for the client."""
+
+
+@contextmanager
+def _daemon_errors() -> Generator[None]:
+    try:
+        yield
+    except HttpError as exc:
+        raise DaemonError(f"the Docker daemon's answer is not usable: {exc}") from exc
+    except (OSError, asyncio.IncompleteReadError) as exc:
+        raise DaemonError("the Docker daemon closed the connection") from exc
+
+
+def shared_version(headers: Headers) -> Version | None:
+    """The newest API version both the daemon and the proxy speak, from the daemon's
+    `Api-Version` header. None when there is no such header."""
+    values = header_values(headers, "api-version")
+    if not values:
+        return None
+    version = parse_version(values[0])
+    if version is None or len(values) > 1:
+        raise DaemonError("the Docker daemon's answer has a malformed Api-Version")
+    return min(MAX_API, version)
+
+
+class Upstream:
+    """One connection to the daemon. It carries one request."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+
+    async def request(self, method: str, encoded: bytes) -> Response:
+        """Send a request made by `encode_request` and read the head of its answer."""
+        with _daemon_errors():
+            self._writer.write(encoded)
+            await self._writer.drain()
+            response = await read_response(self._reader, method)
+        if response is None:
+            raise DaemonError("the Docker daemon closed the connection")
+        if response.status < 200:
+            raise DaemonError(f"the Docker daemon answered {response.status}")
+        return response
+
+    async def body(self, response: Response) -> AsyncIterator[bytes]:
+        with _daemon_errors():
+            async for data in iter_body(self._reader, response.framing):
+                yield data
+
+
+class Daemon:
+    def __init__(self, socket: Path) -> None:
+        self._socket = socket
+        self._shared: Version | None = None
+
+    @asynccontextmanager
+    async def connect(self) -> AsyncGenerator[Upstream]:
+        """Raises DaemonError when the daemon cannot be reached."""
+        try:
+            try:
+                reader, writer = await asyncio.open_unix_connection(os.fspath(self._socket))
+            except OSError as exc:
+                raise DaemonError("the Docker daemon is not reachable") from exc
+            try:
+                yield Upstream(reader, writer)
+            finally:
+                writer.transport.abort()
+        except DaemonError:
+            # It may come back as another version.
+            self._shared = None
+            raise
+
+    async def shared_version(self) -> Version:
+        """The newest API version a client may use: the daemon's, at most MAX_API. Asked with the
+        broker's own `_ping`, and again after a connection to the daemon failed."""
+        if self._shared is None:
+            async with self.connect() as upstream:
+                path = f"/v{format_version(MIN_API)}/_ping"
+                response = await upstream.request("GET", encode_request("GET", path))
+            shared = shared_version(response.headers)
+            if shared is None:
+                raise DaemonError(
+                    f"the Docker daemon answered {response.status} without an Api-Version"
+                )
+            self._shared = shared
+        return self._shared

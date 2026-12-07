@@ -47,6 +47,22 @@ def test_unsupported_platform() -> None:
         paths.agent_socket(env={}, platform="win32")
 
 
+def test_docker_socket_is_beside_the_agent_socket() -> None:
+    assert paths.docker_socket(env={}, platform="darwin", home_dir="/Users/u") == Path(
+        "/Users/u/Library/Caches/modgudr/run/docker.sock"
+    )
+    env = {"MODGUDR_SOCKET": "/tmp/mg-x/agent.sock"}
+    assert paths.docker_socket(env=env) == Path("/tmp/mg-x/docker.sock")
+
+
+def test_docker_socket_path_too_long() -> None:
+    # `a.sock` still fits in the limit; `docker.sock` in the same directory does not.
+    agent = "/tmp/" + "a" * 90 + "/a.sock"
+    assert paths.agent_socket(env={"MODGUDR_SOCKET": agent}) == Path(agent)
+    with pytest.raises(UsageError, match="socket path too long"):
+        paths.docker_socket(env={"MODGUDR_SOCKET": agent})
+
+
 def test_home_override_and_human_socket() -> None:
     env = {"MODGUDR_HOME": "/tmp/mg-h"}
     assert paths.modgudr_home(env=env) == Path("/tmp/mg-h")
