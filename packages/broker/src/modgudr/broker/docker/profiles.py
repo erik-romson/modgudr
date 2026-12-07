@@ -1,0 +1,106 @@
+"""The profiles that apply to an agent session's start directory, and the one an image selects."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Collection, Mapping
+from pathlib import Path
+
+from .images import ImageRef, parse_image
+from .model import DockerCeiling, DockerPolicy, Profile, check_profile
+from .project import ProjectFileError, project_file_path, read_project_file
+from .trust import TrustStore, TrustStoreError
+
+#: The client label that chooses between two profiles listing one image.
+PROFILE_LABEL = "modgudr.profile"
+#: The tag of a reference that gives neither a tag nor a digest, as the daemon reads it.
+_DEFAULT_TAG = "latest"
+
+
+class ProfileRefused(Exception):
+    """No profile applies. The message says why, for the client."""
+
+
+def effective_profiles(
+    session_start_dir: Path,
+    policy: DockerPolicy,
+    trust: TrustStore,
+    ceiling: DockerCeiling,
+    target_hosts: Collection[str] | None,
+) -> dict[str, Profile]:
+    """The scope's profiles, with the approved project file's added over them by name.
+
+    Raises ProfileRefused when the project file is unapproved, changed, removed or unusable, when
+    the trust store cannot be read, and when nothing applies.
+    """
+    path = project_file_path(session_start_dir)
+    ask = f"ask your developer to run `modgudr trust` in `{session_start_dir}`"
+    try:
+        approval = trust.approval(session_start_dir)
+        project = read_project_file(session_start_dir, uid=os.getuid())
+    except (TrustStoreError, ProjectFileError) as exc:
+        raise ProfileRefused(str(exc)) from exc
+    if project is None:
+        if approval is not None:
+            raise ProfileRefused(f"the approved project file `{path}` is gone; {ask}")
+    elif approval is None or approval.sha256 != project.sha256:
+        raise ProfileRefused(f"the project file `{path}` is not approved; {ask}")
+
+    profiles: dict[str, Profile] = {}
+    for scope in policy.scopes.values():
+        if str(session_start_dir) in scope.paths:
+            profiles.update(scope.docker.profiles)
+    if project is not None:
+        problems = [
+            f"profile {name!r}: {problem}"
+            for name, profile in project.profiles.items()
+            for problem in check_profile(profile, ceiling, target_hosts)
+        ]
+        if problems:
+            raise ProfileRefused(f"the project file `{path}` is refused: {'; '.join(problems)}")
+        profiles.update(project.profiles)
+    if not profiles:
+        raise ProfileRefused(
+            f"no Docker profiles apply to `{session_start_dir}` "
+            f"(looked for a scope listing it and for `{path}`)"
+        )
+    return profiles
+
+
+def _lists(profile: Profile, wanted: ImageRef) -> bool:
+    """By repository and digest when `wanted` has a digest, else by repository and tag."""
+    tag = wanted.tag or _DEFAULT_TAG
+    return any(
+        image.name == wanted.name
+        and (image.digest == wanted.digest if wanted.digest is not None else image.tag == tag)
+        for image in profile.images
+    )
+
+
+def select_profile(
+    profiles: Mapping[str, Profile], image_ref: str, label: str | None
+) -> tuple[str, Profile]:
+    """The name and profile that list `image_ref`; `label` is the client's `modgudr.profile`.
+
+    Raises ProfileRefused.
+    """
+    try:
+        wanted = parse_image(image_ref)
+    except ValueError as exc:
+        raise ProfileRefused(str(exc)) from exc
+    matches = [name for name, profile in profiles.items() if _lists(profile, wanted)]
+    if label is not None:
+        if label not in matches:
+            raise ProfileRefused(
+                f"the label {PROFILE_LABEL}={label!r} names no profile that lists {image_ref}"
+            )
+        return label, profiles[label]
+    if not matches:
+        raise ProfileRefused(f"no profile lists the image {image_ref}")
+    if len(matches) > 1:
+        names = ", ".join(repr(name) for name in matches)
+        raise ProfileRefused(
+            f"the profiles {names} list the image {image_ref}; "
+            f"choose one with the label {PROFILE_LABEL}"
+        )
+    return matches[0], profiles[matches[0]]
