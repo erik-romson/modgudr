@@ -11,6 +11,10 @@ from typing import Any
 
 import pytest
 
+from modgudr.broker.app import Broker
+from modgudr.broker.docker.daemon import DaemonError
+from modgudr.broker.docker.model import Profile
+from modgudr.broker.docker.resources import Resources
 from tests.support.brokerfx import BrokerEnv, read_audit, running, wait_for
 from tests.support.dockerfx import (
     INSTALL_ID,
@@ -87,6 +91,18 @@ async def create(env: BrokerEnv, image: str = "alpine:3.22", **ports: str) -> Me
     bindings = {f"{key[1:]}/tcp": [{"HostPort": port}] for key, port in ports.items()}
     body = {"Image": image, "HostConfig": {"PortBindings": bindings}}
     return await call(env, "POST", CONTAINER_CREATE, body)
+
+
+async def prepare_profile(
+    broker: Broker, project: Path, name: str, profile: Mapping[str, object]
+) -> None:
+    """What a build asks of the broker before it starts: the profile's network and forwarders."""
+    front = broker._docker  # pyright: ignore[reportPrivateUsage]
+    assert front is not None
+    resources: Resources = front._resources  # pyright: ignore[reportPrivateUsage]
+    await resources.prepare_profile(
+        agent_session(project), name, Profile.model_validate(profile), "audit-build"
+    )
 
 
 def changes(daemon: FakeDaemon) -> list[str]:
@@ -216,6 +232,54 @@ async def test_a_failing_second_door_takes_everything_back(
         engine.refuse = None
         assert (await create(env)).status == 201
     assert roles(engine) == ["exit", "door", "door", "workload"]
+
+
+async def test_a_prepared_profile_needs_nothing_more_for_a_create(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine, project: Path
+) -> None:
+    async with running(env) as broker:
+        await prepare_profile(broker, project, "shared", PROFILES["shared"])
+        assert roles(engine) == ["exit", "door", "door"]
+        assert len(engine.networks) == 2
+        before = len(changes(daemon))
+        assert (await create(env)).status == 201
+        assert changes(daemon)[before:] == ["POST /containers/create"]
+    assert roles(engine) == ["exit", "door", "door", "workload"]
+    assert len(engine.networks) == 2
+    assert resources(env) == [
+        ("create", kind, "ok") for kind in ("network", "network", "exit", "door", "door")
+    ]
+
+
+@pytest.mark.parametrize("at", [CONTAINER_CREATE, START])
+async def test_a_failing_second_door_takes_a_prepared_profile_back(
+    env: BrokerEnv, engine: FakeEngine, project: Path, at: str
+) -> None:
+    def refuse(path: str, body: Mapping[str, Any]) -> tuple[int, str] | None:
+        if path != at:
+            return None
+        second = any("db.example.com" in e.get("Aliases", ()) for e in endpoints(body).values())
+        return (500, "no space left") if second else None
+
+    async with running(env) as broker:
+        engine.refuse = refuse
+        with pytest.raises(DaemonError, match="no space left"):
+            await prepare_profile(broker, project, "shared", PROFILES["shared"])
+        assert (engine.containers, engine.networks) == ([], [])
+        removed = [kind for action, kind, _ in resources(env) if action == "remove"]
+        started = ["door"] if at == START else []
+        assert removed == [*started, "door", "exit", "network", "network"]
+
+
+async def test_a_prepared_profile_without_egress_is_one_internal_network(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine, project: Path
+) -> None:
+    async with running(env) as broker:
+        await prepare_profile(broker, project, "plain", PROFILES["plain"])
+        assert changes(daemon) == ["POST /networks/create"]
+    (inside,) = engine.sent(NETWORK_CREATE)
+    assert inside["Internal"] is True
+    assert engine.containers == []
 
 
 async def test_a_changed_profile_gets_a_new_exit(

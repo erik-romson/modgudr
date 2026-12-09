@@ -30,7 +30,7 @@ from .forwarders import (
     start_error,
 )
 from .identity import AgentSession
-from .model import DockerCeiling
+from .model import DockerCeiling, Profile
 from .ownership import (
     Listed,
     OwnedContainer,
@@ -118,9 +118,14 @@ class Slot:
 
 @dataclass(frozen=True)
 class _Work:
-    """What one create does on the daemon."""
+    """What one create or build does on the daemon."""
 
-    slot: Slot
+    session: AgentSession
+    #: The profile's name.
+    name: str
+    profile: Profile
+    #: Whether the container publishes ports. A build does not.
+    ports: bool
     place: Place
     audit_id: str
     #: What it made so far, in order.
@@ -214,28 +219,54 @@ class Resources:
         """Make what the slot's container needs and is not there: the networks, the profile's exit
         and doors, and the container's ingress forwarder. Raises DaemonError, and has then removed
         what it made."""
-        session, profile = slot.session, slot.plan.profile_name
-        place = Place(
-            self._ceiling.forwarderImage.pinned,
-            labels.profile_labels(self._install_id, session, profile),
-            labels.network_name(session, profile),
-            labels.outside_name(session, profile),
-        )
-        work = _Work(slot, place, audit_id)
+        session, plan = slot.session, slot.plan
+        work = self._work(session, plan.profile_name, plan.profile, bool(plan.ports), audit_id)
         # Until the lock is free, no other create can use what a failure removes.
         async with self._state(session.key).lock:
             try:
-                await self._ensure_networks(work)
-                await self._ensure_egress(work)
-                if slot.plan.ports:
+                await self._ensure_profile(work)
+                if plan.ports:
                     await self._ensure_image()
-                    body = ingress_body(place, slot.plan)
+                    body = ingress_body(work.place, plan)
                     slot.ingress = await self._create_forwarder(work, labels.INGRESS, body)
             except BaseException:
                 slot.ingress = None
-                for resource in reversed(work.made):
-                    await self._discard(resource, audit_id)
+                await self._undo(work)
                 raise
+
+    async def prepare_profile(
+        self, session: AgentSession, name: str, profile: Profile, audit_id: str
+    ) -> None:
+        """Make the profile's networks, exit and doors where they are not, for a build. It takes
+        no slot. Raises DaemonError, and has then removed what it made."""
+        work = self._work(session, name, profile, False, audit_id)
+        async with self._state(session.key).lock:
+            try:
+                await self._ensure_profile(work)
+            except BaseException:
+                await self._undo(work)
+                raise
+
+    def _work(
+        self, session: AgentSession, name: str, profile: Profile, ports: bool, audit_id: str
+    ) -> _Work:
+        place = Place(
+            self._ceiling.forwarderImage.pinned,
+            labels.profile_labels(self._install_id, session, name),
+            labels.network_name(session, name),
+            labels.outside_name(session, name),
+        )
+        return _Work(session, name, profile, ports, place, audit_id)
+
+    async def _ensure_profile(self, work: _Work) -> None:
+        """The part of a prepare that the session's lock covers. It leaves what it made in
+        `work.made`."""
+        await self._ensure_networks(work)
+        await self._ensure_egress(work)
+
+    async def _undo(self, work: _Work) -> None:
+        for resource in reversed(work.made):
+            await self._discard(resource, work.audit_id)
 
     async def start_forwarders(self, session: AgentSession, workload: OwnedContainer) -> None:
         """Start the forwarders of a workload that do not run, as after a restart of Docker.
@@ -264,15 +295,14 @@ class Resources:
 
     async def _networks(self, work: _Work) -> dict[str, _Network]:
         """The profile's networks by name."""
-        plan = work.slot.plan
-        owner = labels.profile_owner(self._install_id, work.slot.session, plan.profile_name)
+        owner = labels.profile_owner(self._install_id, work.session, work.name)
         content = await self._daemon.call("GET", "/networks", [label_filter(owner)])
         return {network.Name: network for network in parse_answer(_NETWORKS, content)}
 
     async def _ensure_networks(self, work: _Work) -> None:
         """The profile network, and the outside network when the profile has egress or the
         container publishes ports."""
-        place, plan = work.place, work.slot.plan
+        place = work.place
         found = await self._networks(work)
         if place.inside not in found:
             body = {
@@ -283,7 +313,7 @@ class Resources:
                 "Labels": place.labels,
             }
             await self._create(work, NETWORK, body)
-        if (plan.profile.egress or plan.ports) and place.outside not in found:
+        if (work.profile.egress or work.ports) and place.outside not in found:
             body = {
                 "Name": place.outside,
                 "Driver": "bridge",
@@ -294,13 +324,13 @@ class Resources:
     async def _ensure_egress(self, work: _Work) -> None:
         """The exit and the doors. Those that are there stay only when they are complete and the
         exit does what the profile and the ceiling say now."""
-        place, plan = work.place, work.slot.plan
+        place = work.place
         found = [
             container
-            for container in await self._of_profile(work.slot.session, plan.profile_name)
+            for container in await self._of_profile(work.session, work.name)
             if container.label(labels.ROLE) in (labels.EXIT, labels.DOOR)
         ]
-        routes = egress_routes(plan.profile)
+        routes = egress_routes(work.profile)
         doors = door_ports(routes)
         command: list[str] = []
         if routes:
