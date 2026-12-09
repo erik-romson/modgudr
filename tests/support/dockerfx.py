@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
+from modgudr.broker.docker import labels as marks
 from modgudr.broker.docker.identity import AgentSession
 from modgudr.broker.server import SupportsGetsockopt
 
@@ -284,7 +285,23 @@ class FakeEngine:
         )
 
     def add_image(self, image_id: str, labels: Mapping[str, str], parent: str = "") -> None:
-        self.images.append({"Id": image_id, "ParentId": parent, "Labels": dict(labels)})
+        self.images.append(
+            {"Id": image_id, "ParentId": parent, "Labels": dict(labels), "Created": 1, "Size": 1}
+        )
+
+    def add_built(
+        self, number: int, build: int, *, profile: str, name: str, session: str = "key-a"
+    ) -> str:
+        """The finished image of a build of `name` by the session with this key, as the daemon holds
+        it, with the id `number` and the build number `build`. Returns its id."""
+        image_id = f"sha256:{number:064x}"
+        found = {
+            **marks.image_owner(INSTALL_ID, session),
+            marks.IMAGE_PROFILE: profile,
+            **marks.done_marks(name, build),
+        }
+        self.add_image(image_id, found)
+        return image_id
 
     def with_role(self, role: str) -> list[dict[str, Any]]:
         """The containers whose `modgudr.role` is `role`."""
@@ -376,9 +393,9 @@ class FakeEngine:
             request: Message, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
         ) -> None:
             query = parse_qs(request.first.split(" ")[1].partition("?")[2])
-            wanted = {
-                tuple(label.split("=", 1)) for label in json.loads(query["filters"][0])["label"]
-            }
+            # Without `filters` it lists everything, as the daemon does.
+            filters = json.loads(query["filters"][0]) if "filters" in query else {"label": []}
+            wanted = {tuple(label.split("=", 1)) for label in filters["label"]}
             found = [item for item in items if wanted <= set(item["Labels"].items())]
             await self.daemon.answer(found)(request, reader, writer)
 

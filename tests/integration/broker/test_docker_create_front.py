@@ -25,6 +25,8 @@ from tests.support.dockerfx import (
 from tests.support.dockerpolicyfx import IMAGE, make_docker_env, make_project
 
 OTHER = "docker.io/library/redis:7@sha256:" + "1" * 64
+TEMURIN = "docker.io/library/eclipse-temurin:25-jdk@sha256:" + "2" * 64
+SHOP = "shop-server:local"
 CREATE = "/v1.47/containers/create"
 NETWORK_CREATE = "/networks/create"
 CONTAINER_CREATE = "/containers/create"
@@ -45,7 +47,12 @@ def env(shortdir: Path, project: Path, sessions: FakeSessions) -> BrokerEnv:
     return make_docker_env(
         shortdir,
         scoped=[project],
-        profiles={"shared": {"images": [IMAGE]}, "cache": {"images": [OTHER]}},
+        profiles={
+            "shared": {"images": [IMAGE]},
+            "cache": {"images": [OTHER]},
+            "shop": {"images": [TEMURIN], "builds": [SHOP]},
+        },
+        ceiling={"builds": {"maxContext": "8MiB", "timeoutMinutes": 1, "maxImages": 2}},
         max_containers=2,
         docker_sessions=sessions,
         docker_install_id=INSTALL_ID,
@@ -280,3 +287,70 @@ async def test_creates_on_one_connection(env: BrokerEnv, engine: FakeEngine) -> 
         body = json.dumps({"Image": "alpine:3.22"}).encode()
         statuses = [(await client.request("POST", CREATE, body)).status for _ in range(3)]
     assert statuses == [201, 201, 403]
+
+
+# --- a build name --------------------------------------------------------------------------------
+
+
+async def test_a_create_before_the_build_is_404_and_takes_no_slot(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine
+) -> None:
+    async with running(env):
+        # More than there are slots.
+        for _ in range(3):
+            answer = await create(env, SHOP)
+            assert (answer.status, answer.message) == (404, f"No such image: {SHOP}")
+        assert (engine.networks, engine.containers) == ([], [])
+        assert (await create(env)).status == 201
+        assert (await create(env)).status == 201
+    assert [r["rule"] for r in records(env, "denied")] == ["image"] * 3
+
+
+async def test_a_create_from_the_newest_image_of_a_build_name(
+    env: BrokerEnv, engine: FakeEngine
+) -> None:
+    engine.add_built(1, 10, profile="shop", name=SHOP)
+    newest = engine.add_built(2, 30, profile="shop", name=SHOP)
+    engine.add_built(3, 20, profile="shop", name=SHOP)
+    # Another session's image, with a higher number.
+    engine.add_built(4, 99, profile="shop", name=SHOP, session="key-b")
+    async with running(env):
+        answer = await create(env, SHOP, Cmd=["true"])
+        assert answer.status == 201, answer.body
+    (container,) = engine.sent(CONTAINER_CREATE)
+    assert container["Image"] == newest
+    assert container["Cmd"] == ["true"]
+    assert container["Labels"]["modgudr.profile"] == "shop"
+    # The profile of the build name.
+    assert container["HostConfig"]["NetworkMode"] == engine.networks[0]["Name"]
+
+
+async def test_a_name_whose_newest_image_is_gone_is_not_built(
+    env: BrokerEnv, engine: FakeEngine
+) -> None:
+    engine.add_built(1, 10, profile="shop", name=SHOP)
+    newest = engine.add_built(2, 20, profile="shop", name=SHOP)
+    async with running(env):
+        assert (await create(env, SHOP)).status == 201
+        engine.images[:] = [image for image in engine.images if image["Id"] != newest]
+        answer = await create(env, SHOP)
+    assert (answer.status, answer.message) == (404, f"No such image: {SHOP}")
+
+
+@pytest.mark.parametrize(
+    ("image", "body", "status"),
+    [
+        (SHOP, {"Labels": {"modgudr.profile": "shared"}}, 403),
+        ("sha256:" + "1" * 64, {}, 403),
+        ("1" * 64, {}, 403),
+        ("shop-server:other", {}, 403),
+    ],
+)
+async def test_what_is_not_a_build_name_or_names_the_wrong_profile(
+    env: BrokerEnv, engine: FakeEngine, image: str, body: dict[str, object], status: int
+) -> None:
+    engine.add_built(1, 10, profile="shop", name=SHOP)
+    async with running(env):
+        answer = await create(env, image, **body)
+    assert answer.status == status, answer.body
+    assert engine.sent(CONTAINER_CREATE) == []

@@ -17,6 +17,7 @@ from typing import Any, BinaryIO, cast
 from urllib.parse import parse_qsl, urlencode
 
 import pytest
+import yaml
 
 from modgudr.broker.app import SHUTDOWN_GRACE, Broker
 from modgudr.broker.audit import AuditUnavailable
@@ -28,7 +29,14 @@ from modgudr.broker.docker.http import encode_chunk
 from modgudr.broker.docker.identity import AgentSession
 from modgudr.broker.docker.images import parse_image
 from modgudr.broker.docker.model import Profile
-from tests.support.brokerfx import BrokerEnv, audit_text, read_audit, running, wait_for
+from tests.support.brokerfx import (
+    BrokerEnv,
+    audit_text,
+    read_audit,
+    running,
+    wait_for,
+    write_file,
+)
 from tests.support.dockerfx import (
     INSTALL_ID,
     Client,
@@ -338,6 +346,14 @@ def building(broker: Broker) -> set[str]:
     docker = broker._docker  # pyright: ignore[reportPrivateUsage]
     assert docker is not None
     return docker._building  # pyright: ignore[reportPrivateUsage]
+
+
+async def first_pass(broker: Broker) -> None:
+    """Wait until the cleanup has listed the images that sessions built before the broker started:
+    from then on it removes only what a build leaves superseded."""
+    docker = broker._docker  # pyright: ignore[reportPrivateUsage]
+    assert docker is not None
+    await wait_for(lambda: docker._cleanup._swept, timeout=30)  # pyright: ignore[reportPrivateUsage]
 
 
 def daemon_dockerfile(session: AgentSession, dockerfile: str = DOCKERFILE_TEXT) -> bytes:
@@ -914,6 +930,8 @@ async def test_a_failed_build_removes_no_superseded_image(
     broker: Broker,
     how: str,
 ) -> None:
+    # A pass that comes later would remove the first build's image as superseded.
+    await first_pass(broker)
     assert (await build(env)).status == 200
     deletes = image_deletes(daemon)
     if how == "error-detail":
@@ -1005,3 +1023,157 @@ async def test_without_a_decision_record_nothing_is_built(
     assert (answer.status, answer.message) == (503, "modgudr: the audit log cannot be written")
     assert sent_builds(daemon) == []
     assert not building(broker)
+
+
+# --- running what was built ----------------------------------------------------------------------
+
+CREATE_PATH = "/containers/create"
+
+
+async def ask(env: BrokerEnv, method: str, target: str, body: bytes | None = None) -> Message:
+    async with connect(env.config.docker_socket) as client:
+        return await client.request(method, target, body, Content_Type="application/json")
+
+
+async def create(env: BrokerEnv, image: str = NAME) -> Message:
+    return await ask(env, "POST", "/v1.47/containers/create", json.dumps({"Image": image}).encode())
+
+
+def created_from(engine: FakeEngine) -> list[str]:
+    """The images that the containers were created from, in order."""
+    return [body["Image"] for body in engine.sent(CREATE_PATH) if "Image" in body]
+
+
+async def gone(env: BrokerEnv) -> None:
+    """What create, inspect, list and removal say of a name that has no image."""
+    message = f"No such image: {NAME}"
+    answer = await create(env)
+    assert (answer.status, answer.message) == (404, message)
+    answer = await ask(env, "GET", f"/v1.47/images/{NAME}/json")
+    assert (answer.status, answer.message) == (404, message)
+    answer = await ask(env, "GET", "/v1.47/images/json")
+    assert (answer.status, json.loads(answer.body)) == (200, [])
+    answer = await ask(env, "DELETE", f"/v1.47/images/{NAME}")
+    assert (answer.status, answer.message) == (404, message)
+
+
+async def test_a_build_can_be_run_inspected_listed_and_removed(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine, builder: Builder, broker: Broker
+) -> None:
+    await gone(env)
+    assert (await build(env)).status == 200
+    (done,) = builder.done
+
+    assert (await create(env)).status == 201
+    assert created_from(engine) == [done]
+    inspected = await ask(env, "GET", f"/v1.47/images/{NAME}/json")
+    assert (inspected.status, json.loads(inspected.body)["RepoTags"]) == (200, [NAME])
+    listed = await ask(env, "GET", "/v1.47/images/json")
+    assert [(image["Id"], image["RepoTags"]) for image in json.loads(listed.body)] == [
+        (done, [NAME])
+    ]
+
+    removed = await ask(env, "DELETE", f"/v1.47/images/{NAME}")
+    assert (removed.status, json.loads(removed.body)) == (200, [{"Deleted": done}])
+    assert [image["Id"] for image in engine.images] == builder.stages
+    await gone(env)
+
+
+async def test_two_sessions_with_one_build_name_get_their_own_image(
+    env: BrokerEnv,
+    engine: FakeEngine,
+    builder: Builder,
+    broker: Broker,
+    sessions: FakeSessions,
+    a: AgentSession,
+    b: AgentSession,
+) -> None:
+    assert (await build(env)).status == 200
+    sessions.next = b
+    await gone(env)
+    assert (await build(env)).status == 200
+    first, second = builder.done
+    for session in (a, b):
+        sessions.next = session
+        assert (await create(env)).status == 201
+    assert created_from(engine) == [first, second]
+
+    # A removal is the session's own.
+    removed = await ask(env, "DELETE", f"/v1.47/images/{NAME}")
+    assert removed.status == 200
+    sessions.next = a
+    assert (await create(env)).status == 201
+    assert created_from(engine)[-1] == first
+
+
+async def test_a_broker_restart_between_build_and_create_changes_nothing(
+    env: BrokerEnv, engine: FakeEngine, builder: Builder
+) -> None:
+    async with running(env):
+        assert (await build(env)).status == 200
+        assert (await build(env)).status == 200
+    first, second = builder.done
+    async with running(env):
+        assert (await create(env)).status == 201
+        listed = await ask(env, "GET", "/v1.47/images/json")
+        assert [image["Id"] for image in json.loads(listed.body)] == [second]
+    assert created_from(engine) == [second]
+    assert first not in {image["Id"] for image in engine.images}
+
+
+async def test_a_newest_image_that_is_gone_is_never_replaced_by_an_older_one(
+    env: BrokerEnv, engine: FakeEngine, builder: Builder
+) -> None:
+    async with running(env):
+        assert (await build(env)).status == 200
+        (first,) = builder.done
+        # A container uses it, so the next build cannot remove it.
+        engine.started("c" * 64, {}, image=first, network="n")
+        assert (await build(env)).status == 200
+        second = builder.done[1]
+        assert {image["Id"] for image in engine.images} >= {first, second}
+        engine.images[:] = [image for image in engine.images if image["Id"] != second]
+    async with running(env):
+        await gone(env)
+        assert first in {image["Id"] for image in engine.images}
+
+        assert (await build(env)).status == 200
+        third = builder.done[2]
+        assert (await create(env)).status == 201
+    assert created_from(engine) == [third]
+
+
+async def test_code_that_is_changed_and_changed_back_gives_the_newest_build(
+    env: BrokerEnv, engine: FakeEngine, builder: Builder, broker: Broker
+) -> None:
+    changed = DOCKERFILE_TEXT + "COPY app.txt /app.txt\n"
+    for number, text in enumerate((DOCKERFILE_TEXT, changed, DOCKERFILE_TEXT)):
+        assert (await build(env, body=tar(text))).status == 200
+        # A container keeps each image, so that the older ones are there to be mistaken.
+        engine.started(f"{number:064x}", {}, image=builder.done[number], network="n")
+    first, second, third = builder.done
+    assert {first, second, third} <= {image["Id"] for image in engine.images}
+    # The daemon's creation times and order of listing say nothing about which build is newest.
+    for image in engine.images:
+        image["Created"] = 1 if image["Id"] == third else 9
+    engine.images.reverse()
+    assert (await create(env)).status == 201
+    assert created_from(engine) == [third]
+    listed = await ask(env, "GET", "/v1.47/images/json")
+    assert [image["Id"] for image in json.loads(listed.body)] == [third]
+
+
+async def test_a_profile_that_loses_the_build_name_gives_403(
+    env: BrokerEnv, engine: FakeEngine, builder: Builder
+) -> None:
+    async with running(env):
+        assert (await build(env)).status == 200
+    path = env.policy_dir / "55-docker.yaml"
+    policy = yaml.safe_load(path.read_text())
+    del policy["scopes"]["shop"]["docker"]["profiles"]["shop"]["builds"]
+    write_file(path, yaml.safe_dump(policy))
+    async with running(env):
+        answer = await create(env)
+    assert answer.status == 403
+    assert f"no profile lists the image {NAME}" in answer.message
+    assert created_from(engine) == []

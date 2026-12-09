@@ -1,17 +1,21 @@
-"""Pulls, image inspects and the image list: only images the session's profiles list, and always
-by digest.
+"""Pulls, image inspects, the image list and image removals: only images the session's profiles
+list, and always by digest.
 
 The daemon gets the profile's repository and digest, whatever the client wrote. A client's
 `X-Registry-Auth` is never passed on; the broker sends its own (`credentials.py`).
+
+A build name (`profiles.build_name`) means the newest image that the session built under it. It is
+in no registry, so a pull of it is a 404, and only a removal of it is allowed.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -21,14 +25,22 @@ from .daemon import Daemon, DaemonError, error_answer, own_request, parse_answer
 from .http import Request
 from .images import ImageRef, parse_image
 from .model import Profile
-from .profiles import ProfileRefused, listed_image
+from .profiles import ProfileRefused, build_name, listed_image
 from .refusal import Refusal
+
+if TYPE_CHECKING:
+    # `builds` imports this module.
+    from .builds import SessionBuilds
+
+#: Looks up the session's finished builds. It is called only for a request that needs them.
+type Lookup = Callable[[], Awaitable[SessionBuilds]]
 
 RULE = "query"
 PULL = "/images/create"
 LIST = "/images/json"
 
 _INSPECT = re.compile(r"/images/(.+)/json")
+_REMOVE = re.compile(r"/images/(.+)")
 _PULL_KEYS = frozenset({"fromImage", "tag", "platform"})
 #: All but `filters` only ask for details that the list never gives, so they change nothing.
 _LIST_KEYS = frozenset({"all", "digests", "shared-size", "manifests", "filters"})
@@ -50,6 +62,7 @@ class _Progress(BaseModel):
 
 
 _PROGRESS = TypeAdapter(_Progress)
+_OBJECT = TypeAdapter(dict[str, object])
 
 
 class _Image(BaseModel):
@@ -67,9 +80,11 @@ _IMAGES = TypeAdapter(list[_Image])
 
 @dataclass(frozen=True)
 class Route:
-    #: The client's reference to the image of an inspect. None for a pull and the list.
+    #: The client's reference to the image of an inspect or a removal. None for a pull and the
+    #: list.
     ref: str | None
     lists: bool = False
+    removes: bool = False
 
 
 def route(method: str, path: str) -> Route | None:
@@ -78,6 +93,9 @@ def route(method: str, path: str) -> Route | None:
         return Route(None)
     if (method, path) == ("GET", LIST):
         return Route(None, lists=True)
+    if method == "DELETE":
+        removal = _REMOVE.fullmatch(path)
+        return None if removal is None else Route(removal[1], removes=True)
     match = _INSPECT.fullmatch(path)
     return Route(match[1]) if method == "GET" and match is not None else None
 
@@ -88,13 +106,20 @@ async def allow(
     *,
     profiles: Mapping[str, Profile],
     credentials: RegistryCredentials,
+    builds: Lookup,
 ) -> Allowed:
-    """Check a request of a route. Raises Refusal."""
+    """Check a request of a route. Raises Refusal and DaemonError."""
+    if found.ref is not None and found.removes:
+        return await _remove(found.ref, request.query, profiles, builds)
     if found.ref is not None:
-        return _inspect(found.ref, request.query, profiles)
+        return await _inspect(found.ref, request.query, profiles, builds)
     if found.lists:
-        return _list(request.query, profiles)
+        return await _list(request.query, profiles, builds)
     given, wanted = _wanted(request.query)
+    named = _named(profiles, str(wanted))
+    if named is not None:
+        message = f"{named[1]} is not in a registry; build it with docker build"
+        raise Refusal(404, "image", f"modgudr: {message}")
     image = _listed(profiles, wanted)
     if image is None:
         raise Refusal(403, "image", f"modgudr: no profile lists the image {wanted}")
@@ -146,9 +171,55 @@ async def _auth_headers(
     return () if auth is None else (("X-Registry-Auth", auth),)
 
 
-def _inspect(ref: str, query: Query, profiles: Mapping[str, Profile]) -> Allowed:
+def _named(profiles: Mapping[str, Profile], ref: str) -> tuple[str, str] | None:
+    """The profile's name and the build name that `ref` means, if any."""
+    try:
+        return build_name(profiles, ref)
+    except ProfileRefused as exc:
+        raise Refusal(403, "image", f"modgudr: {exc}") from exc
+
+
+def _tagged(content: bytes, *, name: str) -> bytes:
+    """The daemon's inspect of a built image, which has no tag, with the build name as its tag."""
+    found = parse_answer(_OBJECT, content)
+    found["RepoTags"] = [name]
+    return json.dumps(found, separators=(",", ":")).encode("ascii")
+
+
+async def _remove(
+    ref: str, query: Query, profiles: Mapping[str, Profile], builds: Lookup
+) -> Allowed:
+    """A removal of a build name: its `done` images, the oldest first and the newest last. The
+    newest has to be there: an older one is never taken for the name."""
     if query:
         raise Refusal(403, RULE, f"modgudr: the query key {query[0][0]!r} is not allowed")
+    named = _named(profiles, ref)
+    if named is None:
+        message = f"{ref} is not an image of docker build; only those can be removed"
+        raise Refusal(403, "image", f"modgudr: {message}")
+    found = await builds()
+    newest = found.newest.get(named)
+    if newest is None:
+        raise Refusal(404, "image", f"No such image: {ref}")
+    older = sorted(
+        (built for built in found.superseded if (built.profile, built.name) == named),
+        key=lambda built: built.number,
+    )
+    ids = (*(built.id for built in older), newest.id)
+    return Allowed(f"/images/{newest.id}", (("noprune", "1"),), images=ids)
+
+
+async def _inspect(
+    ref: str, query: Query, profiles: Mapping[str, Profile], builds: Lookup
+) -> Allowed:
+    if query:
+        raise Refusal(403, RULE, f"modgudr: the query key {query[0][0]!r} is not allowed")
+    named = _named(profiles, ref)
+    if named is not None:
+        newest = (await builds()).newest.get(named)
+        if newest is None:
+            raise Refusal(404, "image", f"No such image: {ref}")
+        return Allowed(f"/images/{newest.id}/json", (), rewrite=partial(_tagged, name=named[1]))
     try:
         image = _listed(profiles, parse_image(ref))
     except ValueError:
@@ -159,8 +230,9 @@ def _inspect(ref: str, query: Query, profiles: Mapping[str, Profile]) -> Allowed
     return Allowed(f"/images/{image.pinned}/json", ())
 
 
-def _list(query: Query, profiles: Mapping[str, Profile]) -> Allowed:
-    """The daemon is asked for everything; `_only_listed` makes the answer."""
+async def _list(query: Query, profiles: Mapping[str, Profile], builds: Lookup) -> Allowed:
+    """The daemon is asked for everything; `_only_listed` makes the answer. The newest image of
+    each build name is in it under that name, if the `reference` filter is for it."""
     given = _unique(query, _LIST_KEYS)
     try:
         filters = _FILTERS.validate_json(given.get("filters", "{}"), strict=True)
@@ -181,7 +253,15 @@ def _list(query: Query, profiles: Mapping[str, Profile]) -> Allowed:
         if not wanted or any(_means(ref, image) for ref in wanted)
     }
     in_order = sorted(images, key=str)
-    return Allowed(LIST, (("digests", "1"),), rewrite=partial(_only_listed, images=in_order))
+    built: dict[str, str] = {}
+    if any(profile.builds for profile in profiles.values()):
+        for named, newest in (await builds()).newest.items():
+            if _named(profiles, named[1]) == named and (
+                not wanted or any(_means(ref, parse_image(named[1])) for ref in wanted)
+            ):
+                built[newest.id] = named[1]
+    rewrite = partial(_only_listed, images=in_order, built=built)
+    return Allowed(LIST, (("digests", "1"),), rewrite=rewrite)
 
 
 def _means(wanted: ImageRef, image: ImageRef) -> bool:
@@ -193,15 +273,19 @@ def _means(wanted: ImageRef, image: ImageRef) -> bool:
     )
 
 
-def _only_listed(content: bytes, *, images: Sequence[ImageRef]) -> bytes:
-    """The daemon's list with only `images`, under the profiles' names. The daemon's other names of
-    an image, and what uses it, stay hidden."""
+def _only_listed(content: bytes, *, images: Sequence[ImageRef], built: Mapping[str, str]) -> bytes:
+    """The daemon's list with only `images`, under the profiles' names, and the images in `built`,
+    by id, under their build names. The daemon's other names of an image, and what uses it, stay
+    hidden."""
     answer: list[dict[str, object]] = []
     for found in parse_answer(_IMAGES, content):
         digests = {_pinned(text) for text in found.RepoDigests or ()}
         names = [image for image in images if image.pinned in digests]
-        if names:
+        build = built.get(found.Id)
+        if names or build is not None:
             tags = [f"{image.familiar}:{image.tag}" for image in names if image.tag is not None]
+            if build is not None:
+                tags.append(build)
             pinned = [f"{image.familiar}@{image.digest}" for image in names]
             answer.append(
                 {

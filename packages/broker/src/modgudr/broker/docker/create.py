@@ -31,7 +31,7 @@ from .jsonbody import (
     strings,
 )
 from .model import DockerCeiling, Profile
-from .profiles import PROFILE_LABEL, ProfileRefused, pinned_image, select_profile
+from .profiles import PROFILE_LABEL, ProfileRefused, build_name, pinned_image, select_profile
 from .refusal import Refusal
 
 RULE = "create"
@@ -53,6 +53,9 @@ class CreateContext:
     install_id: str
     profiles: Mapping[str, Profile]
     ceiling: DockerCeiling
+    #: The id of the newest image that the session built under the build name that `Image` is.
+    #: None when `Image` is no build name, or the session has not built it.
+    built: str | None = None
 
 
 @dataclass(frozen=True)
@@ -382,8 +385,22 @@ def check_create(body: bytes, ctx: CreateContext) -> CreatePlan | Refusal:
     if not isinstance(image, str):
         return Refusal(400, RULE, "modgudr: Image: expected an image reference")
     try:
-        name, profile = select_profile(ctx.profiles, image, _profile_label(given))
-        pinned = pinned_image(profile, image).pinned
+        found = build_name(ctx.profiles, image)
+        if found is None:
+            name, profile = select_profile(ctx.profiles, image, _profile_label(given))
+            pinned = pinned_image(profile, image).pinned
+        else:
+            name = found[0]
+            profile = ctx.profiles[name]
+            label = _profile_label(given)
+            if label is not None and label != name:
+                message = (
+                    f"the label {PROFILE_LABEL}={label!r} names no profile that builds {image}"
+                )
+                raise ProfileRefused(message)
+            if ctx.built is None:
+                return Refusal(404, "image", f"No such image: {image}")
+            pinned = ctx.built
     except ProfileRefused as exc:
         return Refusal(403, "image", f"modgudr: {exc}")
     memory, cpus = default_limits(profile, ctx.ceiling)

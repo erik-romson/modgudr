@@ -46,6 +46,10 @@ PROFILES = {
         "one": {"images": [f"postgres:17@{D}"]},
         "two": {"images": [f"postgres:17@{E}", f"mysql:8@{D}", f"mysql:8@{E}"]},
         "testcontainers": {"images": [f"postgres:17-alpine@{D}"]},
+        "shop": {
+            "images": [f"eclipse-temurin:25-jdk@{D}"],
+            "builds": ["shop-server:local", "shop-relay:local"],
+        },
     }.items()
 }
 CONTEXT = CreateContext(agent_session(Path("/work")), INSTALL_ID, PROFILES, CEILING)
@@ -582,6 +586,75 @@ def test_the_label_chooses_the_profile_and_its_digest() -> None:
     plan = accepted("postgres:17", Labels={"modgudr.profile": "two"})
     assert (plan.profile_name, plan.body["Image"]) == ("two", f"docker.io/library/postgres@{E}")
     assert accepted(f"mysql:8@{E}").body["Image"] == f"docker.io/library/mysql@{E}"
+
+
+# --- build names ---------------------------------------------------------------------------------
+
+BUILT = "sha256:" + "b" * 64
+
+
+def built(image: str, *, found: str | None = BUILT, **body: object) -> CreatePlan | Refusal:
+    context = CreateContext(CONTEXT.session, INSTALL_ID, PROFILES, CEILING, found)
+    return check_create(json.dumps({"Image": image, **body}).encode(), context)
+
+
+@pytest.mark.parametrize("image", ["shop-server:local", "docker.io/library/shop-relay:local"])
+@pytest.mark.parametrize("labels", [{}, {"modgudr.profile": "shop"}], ids=["no-label", "label"])
+def test_a_build_name_is_created_from_the_id_that_was_looked_up(
+    image: str, labels: dict[str, str]
+) -> None:
+    plan = built(image, Labels=labels)
+    assert isinstance(plan, CreatePlan), plan
+    assert (plan.profile_name, plan.body["Image"]) == ("shop", BUILT)
+    # The rest is a create like any other.
+    assert plan.body["Labels"]["modgudr.profile"] == "shop"  # pyright: ignore[reportIndexIssue]
+    assert host(plan)["NetworkMode"].startswith("modgudr-")
+    assert host(plan)["Memory"] == 4 * GIB
+
+
+BUILT_CASES = [
+    pytest.param(
+        "shop-server:local",
+        {"Labels": {"modgudr.profile": "web"}},
+        BUILT,
+        "names no profile that builds",
+        id="label-of-another-profile",
+    ),
+    pytest.param(BUILT, {}, BUILT, "no profile lists the image", id="image-id-with-prefix"),
+    pytest.param("b" * 64, {}, BUILT, "an image id is not a name", id="image-id"),
+    pytest.param(
+        f"shop-server:local@{D}", {}, BUILT, "no profile lists the image", id="build-name-by-digest"
+    ),
+]
+
+
+@pytest.mark.parametrize(("image", "body", "found", "message"), BUILT_CASES)
+def test_a_create_that_is_refused_for_a_build_name(
+    image: str, body: dict[str, object], found: str, message: str
+) -> None:
+    refusal = built(image, found=found, **body)
+    assert isinstance(refusal, Refusal)
+    assert refusal.status == 403
+    assert message in str(refusal)
+
+
+def test_the_limits_are_those_of_any_create() -> None:
+    refusal = built("shop-server:local", HostConfig={"Memory": 10 * GIB})
+    assert isinstance(refusal, Refusal)
+    assert (refusal.status, refusal.rule) == (403, "create")
+    assert "HostConfig.Memory" in str(refusal)
+
+
+def test_a_build_name_that_is_not_built_is_not_found() -> None:
+    refusal = built("shop-server:local", found=None)
+    assert isinstance(refusal, Refusal)
+    assert (refusal.status, str(refusal)) == (404, "No such image: shop-server:local")
+
+
+def test_an_id_from_the_front_is_for_build_names_only() -> None:
+    plan = built("alpine:3.22")
+    assert isinstance(plan, CreatePlan)
+    assert plan.body["Image"] == f"docker.io/library/alpine@{D}"
 
 
 # --- ports ---------------------------------------------------------------------------------------

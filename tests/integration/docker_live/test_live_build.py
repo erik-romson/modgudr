@@ -813,3 +813,43 @@ def test_containers_started_by_hand_keep_their_images(
         for image in (done["Id"], stage):
             status, _, body = live.api("GET", f"/images/{image}/json")
             assert status == 200, body
+
+
+GREETING = f"""\
+FROM {PYTHON}
+RUN echo "hello from {NAME}" > /greeting
+CMD ["cat", "/greeting"]
+"""
+
+
+def test_a_built_image_is_run_listed_and_removed(
+    live: LiveDocker, shortdir: Path, tmp_path: Path
+) -> None:
+    with broker_for(live, shortdir, {"shop": {"builds": [NAME]}}) as broker:
+        host = broker.env.config.docker_socket
+        succeeded(broker.build(context_folder(tmp_path, GREETING), "-t", NAME))
+        (done,) = done_images(live)
+
+        # The container prints what the image holds.
+        ran = live.docker("run", "--rm", NAME, host=host)
+        assert ran.stdout.strip() == f"hello from {NAME}"
+
+        # The profile's own image is listed too: ask for the name.
+        listed = live.docker(
+            "images", NAME, "--format", "{{.Repository}}:{{.Tag}} {{.ID}}", host=host
+        )
+        assert listed.stdout.split() == [NAME, done["Id"].removeprefix("sha256:")[:12]]
+
+        inspected = live.docker(
+            "image", "inspect", "--format", "{{.Id}} {{.RepoTags}}", NAME, host=host
+        )
+        assert inspected.stdout.strip() == f"{done['Id']} [{NAME}]"
+
+        live.docker("rmi", NAME, host=host)
+        assert done_images(live) == []
+        assert live.docker("images", NAME, "--quiet", host=host).stdout == ""
+
+        # Nothing of the name is left to run, and no registry has it.
+        gone = live.docker("run", "--rm", NAME, host=host, check=False)
+        assert gone.returncode != 0
+        assert "build it with docker build" in gone.stderr

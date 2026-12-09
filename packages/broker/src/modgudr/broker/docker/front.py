@@ -13,7 +13,8 @@ import json
 import logging
 import time
 from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -74,8 +75,9 @@ from .http import (
     reason_phrase,
 )
 from .identity import AgentSession, SessionSource
+from .jsonbody import parse_object
 from .model import DockerBuilds, DockerPolicy, Profile
-from .profiles import ProfileRefused, effective_profiles
+from .profiles import ProfileRefused, build_name, effective_profiles
 from .refusal import Refusal
 from .resources import Resources, Slot
 from .trust import TrustStore
@@ -467,7 +469,17 @@ class DockerFront:
                     fields.update(allowed.audit)
                 elif image is not None:
                     allowed = await pulls.allow(
-                        image, request, profiles=profiles, credentials=self._credentials
+                        image,
+                        request,
+                        profiles=profiles,
+                        credentials=self._credentials,
+                        builds=partial(
+                            session_builds,
+                            self._daemon,
+                            self._numbers,
+                            self.install_id,
+                            session.key,
+                        ),
                     )
                 elif path == CREATE:
                     slot = await self._check_create(session, profiles, request, body)
@@ -560,11 +572,36 @@ class DockerFront:
         refusal = check_query(request.query)
         if refusal is not None:
             raise refusal
-        context = CreateContext(session, self.install_id, profiles, self._policy.ceiling)
+        built = await self._built_image(session, profiles, body or b"")
+        context = CreateContext(session, self.install_id, profiles, self._policy.ceiling, built)
         plan = check_create(body or b"", context)
         if isinstance(plan, Refusal):
             raise plan
         return await self._resources.reserve(session, plan)
+
+    async def _built_image(
+        self, session: AgentSession, profiles: Mapping[str, Profile], body: bytes
+    ) -> str | None:
+        """The id of the newest image that the session built under the build name that the body's
+        `Image` is. None when it is no build name; the body's other faults are `check_create`'s.
+        Raises Refusal (404) when the session has not built it, and DaemonError."""
+        try:
+            image = parse_object(body).get("Image")
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(image, str):
+            return None
+        try:
+            named = build_name(profiles, image)
+        except ProfileRefused as exc:
+            raise Refusal(403, "image", f"modgudr: {exc}") from exc
+        if named is None:
+            return None
+        found = await session_builds(self._daemon, self._numbers, self.install_id, session.key)
+        newest = found.newest.get(named)
+        if newest is None:
+            raise Refusal(404, "image", f"No such image: {image}")
+        return newest.id
 
     async def _refuse(
         self,
@@ -619,6 +656,8 @@ class DockerFront:
                 await self._resources.prepare(slot, call.audit_id)
             elif allowed is not None and allowed.starts is not None:
                 await self._resources.start_forwarders(call.session, allowed.starts)
+            if allowed is not None and allowed.images:
+                return await self._remove_images(conn, call, answer)
             async with self._daemon.connect() as upstream:
                 if hijacks:
                     await self._hijack(conn, call, upstream, answer, record)
@@ -649,6 +688,24 @@ class DockerFront:
                 durationMs=int((time.monotonic() - started) * 1000),
                 **record,
             )
+
+    async def _remove_images(self, conn: _Connection, call: _Call, answer: _Answer) -> bool:
+        """Forward the removal of the images of `call.allowed.images`, one request each, the oldest
+        first. The client gets the answer of the first that the daemon does not remove, such as a
+        409, or else that of the last."""
+        allowed = call.allowed
+        assert allowed is not None
+        older = allowed.images[:-1]
+        for image_id in older:
+            each = replace(call, allowed=replace(allowed, path=f"/images/{image_id}"))
+            async with self._daemon.connect() as upstream:
+                response = await upstream.request(call.request.method, _encode(each))
+                if response.status != 200:
+                    return await _relay(conn, each, upstream, response, answer)
+                await upstream.read(response)
+        async with self._daemon.connect() as upstream:
+            response = await upstream.request(call.request.method, _encode(call))
+            return await _relay(conn, call, upstream, response, answer)
 
     async def _hijack(
         self,

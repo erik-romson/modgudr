@@ -133,6 +133,9 @@ class Allowed:
     starts: OwnedContainer | None = None
     #: The workload that a 204 removes: its ingress forwarder goes with it.
     removes: OwnedContainer | None = None
+    #: The ids of the images that an image removal takes, oldest first. The answer is that of the
+    #: first that the daemon does not remove, or of the last, which is `path`.
+    images: tuple[str, ...] = ()
 
     @property
     def last(self) -> bool:

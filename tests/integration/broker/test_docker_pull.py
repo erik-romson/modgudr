@@ -31,6 +31,7 @@ from tests.support.brokerfx import (
 from tests.support.dockerfx import (
     INSTALL_ID,
     FakeDaemon,
+    FakeEngine,
     FakeSessions,
     Message,
     agent_session,
@@ -46,6 +47,8 @@ PULL = "/v1.47/images/create"
 ALPINE = f"{PULL}?fromImage=alpine&tag=3.22"
 SERVER = f"{PULL}?fromImage=registry.example.com%2Fteam%2Fserver&tag=1.4"
 PROGRESS = [b'{"status":"Pulling"}\r\n', b'{"status":"Downloaded"}\r\n']
+SHOP = "shop-server:local"
+LIMITS = "  builds: {maxContext: 8MiB, timeoutMinutes: 1, maxImages: 2}\n"
 
 
 def registry_entry(env: BrokerEnv, secret: str = "file:registry") -> None:
@@ -66,12 +69,16 @@ def env(shortdir: Path, project: Path) -> BrokerEnv:
     env = make_docker_env(
         shortdir,
         scoped=[project],
-        profiles={"shared": {"images": [IMAGE]}, "phone": {"images": [IMAGE, PRIVATE]}},
+        profiles={
+            "shared": {"images": [IMAGE]},
+            "phone": {"images": [IMAGE, PRIVATE]},
+            "shop": {"images": [IMAGE], "builds": [SHOP]},
+        },
         secrets={**SECRETS, "registry": {"value": PASSWORD, "hosts": ["registry.example.com"]}},
         docker_sessions=FakeSessions(agent_session(project)),
         docker_install_id=INSTALL_ID,
     )
-    company = DOCKER_COMPANY.replace("[docker.io]", "[docker.io, registry.example.com]")
+    company = DOCKER_COMPANY.replace("[docker.io]", "[docker.io, registry.example.com]") + LIMITS
     write_file(env.policy_dir / "00-company.yaml", company)
     registry_entry(env)
     return env
@@ -370,3 +377,185 @@ async def test_a_refused_list(env: BrokerEnv, daemon: FakeDaemon, asked: str, st
         answer = await send(env, "GET", f"/v1.47/images/json?{asked}")
     assert answer.status == status
     assert not [line for line in daemon.lines if "/images/json" in line]
+
+
+# --- build names ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def engine(daemon: FakeDaemon) -> FakeEngine:
+    return FakeEngine(daemon)
+
+
+def built(engine: FakeEngine, number: int, build: int, session: str = "key-a") -> str:
+    """An image of a build of `SHOP`, as the daemon holds it."""
+    return engine.add_built(number, build, profile="shop", name=SHOP, session=session)
+
+
+def sent(daemon: FakeDaemon, start: str) -> list[str]:
+    """The requests to the daemon that start so, without `HTTP/1.1`."""
+    return [line for line in daemon.lines if line.startswith(start)]
+
+
+@pytest.mark.parametrize("after_the_build", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize(
+    "asked",
+    [
+        "fromImage=shop-server&tag=local",
+        "fromImage=docker.io%2Flibrary%2Fshop-server&tag=local",
+    ],
+)
+async def test_a_pull_of_a_build_name_is_404(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine, asked: str, after_the_build: bool
+) -> None:
+    if after_the_build:
+        built(engine, 1, 10)
+    async with running(env):
+        answer = await send(env, "POST", f"{PULL}?{asked}")
+    message = f"modgudr: {SHOP} is not in a registry; build it with docker build"
+    assert (answer.status, answer.message) == (404, message)
+    assert pulls(daemon) == []
+
+
+@pytest.mark.parametrize("name", [SHOP, f"docker.io/library/{SHOP}"])
+async def test_an_inspect_of_a_build_name(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine, name: str
+) -> None:
+    async with running(env):
+        before = await send(env, "GET", f"/v1.47/images/{name}/json")
+        assert (before.status, before.message) == (404, f"No such image: {name}")
+        built(engine, 1, 10)
+        newest = built(engine, 2, 20)
+        built(engine, 3, 99, session="key-b")
+        answer = await send(env, "GET", f"/v1.47/images/{name}/json")
+    assert answer.status == 200, answer.body
+    assert json.loads(answer.body) == {"Id": "sha256:" + "0" * 64, "RepoTags": [SHOP]}
+    assert sent(daemon, "GET /v1.47/images/sha256") == [f"GET /v1.47/images/{newest}/json"]
+
+
+async def test_an_inspect_never_gives_an_older_image(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine
+) -> None:
+    built(engine, 1, 10)
+    newest = built(engine, 2, 20)
+    async with running(env):
+        assert (await send(env, "GET", f"/v1.47/images/{SHOP}/json")).status == 200
+        engine.images[:] = [image for image in engine.images if image["Id"] != newest]
+        answer = await send(env, "GET", f"/v1.47/images/{SHOP}/json")
+    assert (answer.status, answer.message) == (404, f"No such image: {SHOP}")
+    assert len(sent(daemon, "GET /v1.47/images/sha256")) == 1
+
+
+@pytest.mark.parametrize(
+    ("filters", "listed"),
+    [
+        ({}, True),
+        ({"reference": {"shop-server": True}}, True),
+        ({"reference": {SHOP: True}}, True),
+        ({"reference": {"docker.io/library/shop-server:local": True}}, True),
+        ({"reference": {"shop-server:other": True}}, False),
+        ({"reference": {"alpine": True}}, False),
+    ],
+)
+async def test_the_list_has_the_newest_image_of_a_build_name(
+    env: BrokerEnv,
+    daemon: FakeDaemon,
+    engine: FakeEngine,
+    filters: Mapping[str, object],
+    listed: bool,
+) -> None:
+    asked = f"/v1.47/images/json?filters={quote(json.dumps(filters))}"
+    async with running(env):
+        assert json.loads((await send(env, "GET", asked)).body) == []
+        built(engine, 1, 10)
+        newest = built(engine, 2, 20)
+        built(engine, 3, 99, session="key-b")
+        answer = await send(env, "GET", asked)
+    assert answer.status == 200, answer.body
+    found = json.loads(answer.body)
+    assert [(image["Id"], image["RepoTags"]) for image in found] == (
+        [(newest, [SHOP])] if listed else []
+    )
+    assert sent(daemon, "GET /v1.47/images/json") == ["GET /v1.47/images/json?digests=1"] * 2
+
+
+# --- removing a build name -----------------------------------------------------------------------
+
+
+def removals(daemon: FakeDaemon) -> list[str]:
+    """The ids of the images that the daemon was asked to remove, each with `noprune=1`."""
+    lines = sent(daemon, "DELETE ")
+    assert all(line.endswith("?noprune=1") for line in lines), lines
+    return [line.split(" ")[1].partition("?")[0].rpartition("/")[2] for line in lines]
+
+
+async def test_a_name_is_removed_oldest_image_first(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine
+) -> None:
+    newest = built(engine, 2, 20)
+    oldest = built(engine, 1, 10)
+    middle = built(engine, 3, 15)
+    other = built(engine, 4, 99, session="key-b")
+    async with running(env):
+        answer = await send(env, "DELETE", f"/v1.47/images/{SHOP}")
+        assert (answer.status, json.loads(answer.body)) == (200, [{"Deleted": newest}])
+        after = await send(env, "GET", f"/v1.47/images/{SHOP}/json")
+    assert removals(daemon) == [oldest, middle, newest]
+    assert [image["Id"] for image in engine.images] == [other]
+    assert after.status == 404
+
+
+async def test_a_name_that_the_session_did_not_build_is_404(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine
+) -> None:
+    other = built(engine, 1, 10, session="key-b")
+    async with running(env):
+        answer = await send(env, "DELETE", f"/v1.47/images/{SHOP}")
+    assert (answer.status, answer.message) == (404, f"No such image: {SHOP}")
+    assert removals(daemon) == []
+    assert [image["Id"] for image in engine.images] == [other]
+
+
+@pytest.mark.parametrize(
+    "name", ["alpine:3.22", "busybox", "alpine", "1" * 64, "shop-server:other"]
+)
+async def test_only_build_names_are_removed(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine, name: str
+) -> None:
+    built(engine, 1, 10)
+    async with running(env):
+        answer = await send(env, "DELETE", f"/v1.47/images/{name}")
+    assert answer.status == 403, answer.body
+    assert removals(daemon) == []
+
+
+@pytest.mark.parametrize("asked", ["force=1", "noprune=0", "foo=bar", "force=0"])
+async def test_a_removal_takes_no_query_key(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine, asked: str
+) -> None:
+    built(engine, 1, 10)
+    async with running(env):
+        answer = await send(env, "DELETE", f"/v1.47/images/{SHOP}?{asked}")
+    key = asked.partition("=")[0]
+    assert (answer.status, answer.message) == (
+        403,
+        f"modgudr: the query key {key!r} is not allowed",
+    )
+    assert removals(daemon) == []
+
+
+async def test_an_older_image_in_use_stops_the_removal(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine
+) -> None:
+    oldest = built(engine, 1, 10)
+    newest = built(engine, 2, 20)
+    engine.started("c" * 64, {}, image=oldest, network="n")
+    async with running(env):
+        answer = await send(env, "DELETE", f"/v1.47/images/{SHOP}")
+        assert answer.status == 409
+        assert "unable to delete" in answer.message
+        # The name still means its newest image.
+        after = await send(env, "GET", f"/v1.47/images/{SHOP}/json")
+    assert after.status == 200
+    assert removals(daemon) == [oldest]
+    assert {image["Id"] for image in engine.images} == {oldest, newest}
