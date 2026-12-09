@@ -37,16 +37,29 @@ class Port(BaseModel):
     Type: str
 
 
+class _ListedHostConfig(BaseModel):
+    NetworkMode: str = ""
+
+
 class Listed(BaseModel):
-    """A container in the daemon's list, or a network, which has no state and no ports."""
+    """A container in the daemon's list, or a network or an image, which have no state, no ports
+    and no network mode."""
 
     Id: str
+    #: A network's name; a container's list entry has none.
+    Name: str = ""
     Labels: dict[str, str] | None = None
     State: str = ""
     Ports: list[Port] | None = None
+    HostConfig: _ListedHostConfig | None = None
 
     def label(self, key: str) -> str | None:
         return (self.Labels or {}).get(key)
+
+    @property
+    def network_mode(self) -> str:
+        """A container's network mode: the name of the network a build's container runs on."""
+        return "" if self.HostConfig is None else self.HostConfig.NetworkMode
 
 
 _INSPECTED = TypeAdapter(_Inspected)
@@ -114,6 +127,14 @@ async def labelled_networks(daemon: Daemon, wanted: Mapping[str, str]) -> list[L
     content = await daemon.call("GET", "/networks", [label_filter(wanted)])
     found = parse_answer(_LISTED, content)
     return [network for network in found if _carries(network.Labels, wanted)]
+
+
+async def labelled_images(daemon: Daemon, wanted: Mapping[str, str]) -> list[Listed]:
+    """The images, the stages of a build too, that carry all of these labels. Raises
+    DaemonError."""
+    query = [("all", "1"), label_filter(wanted)]
+    found = parse_answer(_LISTED, await daemon.call("GET", "/images/json", query))
+    return [image for image in found if _carries(image.Labels, wanted)]
 
 
 async def ingress_forwarders(

@@ -1,19 +1,37 @@
-"""A build through the classic builder: the query of `POST /build`.
+"""A build through the classic builder: the query of `POST /build`, and the images that a session
+built.
 
 The query is read by a table of the keys that the Docker CLI sends. The daemon never gets it: the
 broker writes the query of its own build from the checked values.
+
+A built image has no tag. Its marks (`labels.py`) say whose it is, and the highest
+`modgudr.image.build` of a name is its newest. That highest number is also kept in a file, so that
+an older image never becomes the newest again when the newer one is removed.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import json
+import os
+import re
+import stat
+import tempfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import cast
+from pathlib import Path
+from typing import Annotated, cast
 
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
+
+from ..policy.model import format_validation_error
+from . import labels
+from .daemon import Daemon
 from .jsonbody import parse_object
 from .model import Profile
+from .ownership import Listed, labelled_images
 from .profiles import ProfileRefused, build_name
 from .refusal import Refusal
+from .resources import ImageRemoval, Resources
 
 RULE = "build"
 #: What a client that asks for BuildKit, or for no builder, is told.
@@ -140,3 +158,231 @@ def _flag(key: str, value: str) -> bool:
         message = f"{key}: expected 1, true, 0, false or nothing, not {value!r}"
         raise Refusal(400, RULE, f"modgudr: {message}")
     return False
+
+
+# --- the images a session built ------------------------------------------------------------------
+
+#: The last numbers, in the broker's private run folder.
+NUMBERS_FILE = "docker-builds.json"
+_NUMBERS_VERSION = 1
+#: A mark's number: decimal digits only, as `int` also reads signs, spaces and `_`.
+_NUMBER = re.compile(r"[0-9]{1,30}")
+
+#: A build name of a session: the profile's name and the name as the profile writes it.
+NameKey = tuple[str, str]
+#: The last numbers by session key, profile and name.
+_Sessions = dict[str, dict[str, dict[str, int]]]
+
+
+class _NumbersFile(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: int
+    #: By session key, profile and build name.
+    sessions: dict[str, dict[str, dict[str, Annotated[StrictInt, Field(ge=0)]]]]
+
+
+class LastNumbers:
+    """The highest `modgudr.image.build` that the broker has seen of each build name. Each read
+    and write takes the whole file without an `await`, so no task of the broker sees half an
+    update."""
+
+    def __init__(self, run_dir: Path) -> None:
+        self.path = run_dir / NUMBERS_FILE
+
+    def raise_to(self, key: str, found: Mapping[NameKey, int]) -> dict[NameKey, int]:
+        """Raise the last numbers of the session with this key to those `found` on the daemon.
+        Returns the session's last numbers. Raises Refusal (500)."""
+        sessions = self._read()
+        own = sessions.setdefault(key, {})
+        changed = False
+        for (profile, name), number in found.items():
+            names = own.setdefault(profile, {})
+            if number > names.get(name, -1):
+                names[name] = number
+                changed = True
+        if changed:
+            self._write(sessions)
+        return {(profile, name): n for profile, names in own.items() for name, n in names.items()}
+
+    def keep_only(self, alive: Callable[[str], bool]) -> None:
+        """Drop the last numbers of the sessions that have ended. Raises Refusal (500)."""
+        sessions = self._read()
+        kept = {key: profiles for key, profiles in sessions.items() if alive(key)}
+        if len(kept) != len(sessions):
+            self._write(kept)
+
+    def _read(self) -> _Sessions:
+        """No file means no builds yet. Raises Refusal (500)."""
+        raw = self._bytes()
+        if raw is None:
+            return {}
+        try:
+            data: object = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError) as exc:
+            raise self._broken("read", f"it is not valid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise self._broken("read", "it is not a JSON object")
+        version = cast("dict[str, object]", data).get("version")
+        # `type`, not `==`: true and 1.0 equal 1.
+        if type(version) is not int or version != _NUMBERS_VERSION:
+            raise self._broken("read", f"unknown version {version!r}")
+        try:
+            sessions = _NumbersFile.model_validate(data).sessions
+        except ValidationError as exc:
+            key, message = format_validation_error(exc)[0]
+            raise self._broken("read", f"{key}: {message}") from exc
+        return {
+            key: {profile: dict(names) for profile, names in profiles.items()}
+            for key, profiles in sessions.items()
+        }
+
+    def _bytes(self) -> bytes | None:
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise self._broken("read", str(exc.strerror)) from exc
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise self._broken("read", "it is not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                return handle.read()
+        except OSError as exc:
+            raise self._broken("read", str(exc.strerror)) from exc
+        finally:
+            os.close(fd)
+
+    def _write(self, sessions: _Sessions) -> None:
+        """Write the file (0600) whole: a temporary file, `fsync`, `rename`, `fsync` the folder.
+        Raises Refusal (500), and the file is then as it was."""
+        content = {"version": _NUMBERS_VERSION, "sessions": sessions}
+        encoded = json.dumps(content, indent=2, sort_keys=True).encode() + b"\n"
+        folder = self.path.parent
+        try:
+            fd, temporary = tempfile.mkstemp(prefix=".tmp-", dir=folder)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                Path(temporary).replace(self.path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as exc:
+            raise self._broken("written", str(exc.strerror)) from exc
+
+    def _broken(self, done: str, reason: str) -> Refusal:
+        message = f"the last numbers of the builds in {self.path} cannot be {done}: {reason}"
+        return Refusal(500, RULE, f"modgudr: {message}")
+
+
+@dataclass(frozen=True)
+class Built:
+    """The image of a finished build."""
+
+    id: str
+    #: The profile's name.
+    profile: str
+    #: The build name, as the profile writes it.
+    name: str
+    number: int
+
+
+@dataclass(frozen=True)
+class SessionBuilds:
+    """A session's finished builds, after the last numbers were raised to theirs."""
+
+    #: The image with the last number of each build name. A name whose image with the last number
+    #: is gone has none: an older image never takes its place.
+    newest: Mapping[NameKey, Built]
+    #: The images below their name's last number.
+    superseded: Sequence[Built]
+    #: The last number of each build name of the session.
+    last: Mapping[NameKey, int]
+
+
+async def session_builds(
+    daemon: Daemon, numbers: LastNumbers, install_id: str, key: str
+) -> SessionBuilds:
+    """List the `done` images of the session with this key, and first raise the last number of
+    each name to the highest on the daemon. Raises Refusal (500) when the last numbers cannot be
+    read or written, and DaemonError."""
+    wanted = {**labels.image_owner(install_id, key), labels.IMAGE_STATE: labels.DONE}
+    found = [
+        built
+        for image in await labelled_images(daemon, wanted)
+        if (built := _built(image)) is not None
+    ]
+    highest: dict[NameKey, int] = {}
+    for built in found:
+        name = (built.profile, built.name)
+        highest[name] = max(highest.get(name, built.number), built.number)
+    last = numbers.raise_to(key, highest)
+    return SessionBuilds(
+        newest={(b.profile, b.name): b for b in found if b.number == last[(b.profile, b.name)]},
+        superseded=[b for b in found if b.number < last[(b.profile, b.name)]],
+        last=last,
+    )
+
+
+def _built(image: Listed) -> Built | None:
+    """None for an image without a whole profile, name and number: it is never the newest, and
+    goes when its session ends."""
+    profile = image.label(labels.IMAGE_PROFILE)
+    name = image.label(labels.IMAGE_NAME)
+    number = image.label(labels.IMAGE_BUILD)
+    if profile is None or name is None or number is None or not _NUMBER.fullmatch(number):
+        return None
+    return Built(image.Id, profile, name, int(number))
+
+
+async def remove_superseded(builds: SessionBuilds, resources: Resources, audit_id: str) -> bool:
+    """Remove the superseded images. Returns whether one stays, as one that a container uses."""
+    stays = False
+    for image in builds.superseded:
+        if await resources.remove_image(image.id, audit_id) is not ImageRemoval.REMOVED:
+            stays = True
+    return stays
+
+
+@dataclass(frozen=True)
+class RemovedImages:
+    """What the removal of all of a session's images did."""
+
+    #: How many went.
+    count: int
+    #: Whether one stays because the daemon keeps it (409): a container uses it, or its child.
+    used: bool
+    #: Whether one stays for another reason.
+    failed: bool
+
+
+async def remove_all(
+    daemon: Daemon, resources: Resources, install_id: str, key: str, audit_id: str
+) -> RemovedImages:
+    """Remove every image of the session with this key, in passes until a pass removes none: a
+    parent can only go after its children. Raises DaemonError."""
+    gone: set[str] = set()
+    while True:
+        found = [
+            image.Id
+            for image in await labelled_images(daemon, labels.image_owner(install_id, key))
+            if image.Id not in gone
+        ]
+        kept: list[ImageRemoval] = []
+        for image_id in found:
+            removal = await resources.remove_image(image_id, audit_id)
+            if removal is ImageRemoval.REMOVED:
+                gone.add(image_id)
+            else:
+                kept.append(removal)
+        if len(kept) == len(found):
+            used, failed = ImageRemoval.USED in kept, ImageRemoval.FAILED in kept
+            return RemovedImages(len(gone), used, failed)

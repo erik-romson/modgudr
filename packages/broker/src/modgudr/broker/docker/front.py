@@ -20,6 +20,7 @@ from typing import cast
 from ..audit import AuditUnavailable, AuditWriter, new_audit_id
 from ..server import Channel, SupportsGetsockopt
 from . import containers, hijack, pulls
+from .builds import LastNumbers
 from .cleanup import Cleanup
 from .create import CreateContext, check_create, check_query
 from .credentials import RegistryCredentials
@@ -192,6 +193,7 @@ class DockerFront:
             resources=self._resources,
             sessions=sessions,
             install_id=install_id,
+            numbers=LastNumbers(run_dir),
             disconnect=self._disconnect,
         )
         self._cleaning: asyncio.Task[None] | None = None

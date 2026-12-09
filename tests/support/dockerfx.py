@@ -221,11 +221,13 @@ START = "/start"
 class FakeEngine:
     """Networks and containers behind a `FakeDaemon`: list by label, create, inspect by name, id
     or the start of an id, start, remove, and `204` for what else is asked of a container. It has
-    every image."""
+    every image to inspect; those in `images` are also listed by label and removed by id."""
 
     daemon: FakeDaemon
     networks: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     containers: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    #: Each with `Id`, `ParentId` and `Labels`. A container uses the one that is its `ImageID`.
+    images: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     #: The error the daemon answers a create with, by path: the status and the message.
     errors: dict[str, tuple[int, str]] = field(default_factory=dict[str, tuple[int, str]])
     refuse: Refuse | None = None
@@ -241,6 +243,7 @@ class FakeEngine:
         self.daemon.otherwise = self._other
         self.daemon.on("GET", "/networks", self._list(self.networks))
         self.daemon.on("GET", "/containers/json", self._list(self.containers))
+        self.daemon.on("GET", "/images/json", self._list(self.images))
         self.daemon.on("POST", "/networks/create", self._create("/networks/create", self.networks))
         self.daemon.on(
             "POST", "/containers/create", self._create("/containers/create", self.containers)
@@ -250,6 +253,24 @@ class FakeEngine:
         self._added.add(container_id)
         self.containers.append({"Id": container_id, "Name": f"/{name}", "Labels": dict(labels)})
 
+    def started(
+        self, container_id: str, labels: Mapping[str, str], *, image: str, network: str
+    ) -> None:
+        """A running container that the broker did not create: from `image`, with its labels, on
+        `network`. A removal removes it."""
+        self.containers.append(
+            {
+                "Id": container_id,
+                "Labels": dict(labels),
+                "ImageID": image,
+                "State": "running",
+                "HostConfig": {"NetworkMode": network},
+            }
+        )
+
+    def add_image(self, image_id: str, labels: Mapping[str, str], parent: str = "") -> None:
+        self.images.append({"Id": image_id, "ParentId": parent, "Labels": dict(labels)})
+
     def with_role(self, role: str) -> list[dict[str, Any]]:
         """The containers whose `modgudr.role` is `role`."""
         return [c for c in self.containers if c["Labels"].get("modgudr.role") == role]
@@ -258,6 +279,8 @@ class FakeEngine:
         family, _, rest = path[1:].partition("/")
         if family == "images" and method == "GET":
             return self.daemon.answer({"Id": "sha256:" + "0" * 64})
+        if family == "images" and method == "DELETE":
+            return self._remove_image(rest)
         if family == "networks" and method == "DELETE":
             self.networks[:] = [network for network in self.networks if network["Id"] != rest]
             return self.daemon.answer(b"", 204)
@@ -282,6 +305,24 @@ class FakeEngine:
         elif method == "DELETE" and container["Id"] not in self._added:
             self.containers.remove(container)
         return self.daemon.answer(b"", 204)
+
+    def _remove_image(self, ref: str) -> Handler:
+        """As the daemon removes an image by its id with `noprune=1`: its parent stays."""
+        found = [image for image in self.images if image["Id"] == ref]
+        if not found:
+            return self.daemon.answer({"message": f"No such image: {ref}"}, 404)
+        short = ref.removeprefix("sha256:")[:12]
+        users = [c["Id"] for c in self.containers if c.get("ImageID") == ref]
+        if users:
+            reason = f"image is being used by running container {users[0][:12]}"
+            message = f"conflict: unable to delete {short} (must be forced) - {reason}"
+            return self.daemon.answer({"message": message}, 409)
+        if any(image["ParentId"] == ref for image in self.images):
+            reason = "image has dependent child images"
+            message = f"conflict: unable to delete {short} (cannot be forced) - {reason}"
+            return self.daemon.answer({"message": message}, 409)
+        self.images.remove(found[0])
+        return self.daemon.answer([{"Deleted": ref}])
 
     def _inspect(self, container: Mapping[str, Any]) -> dict[str, object]:
         return {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,12 @@ from typing import Any
 import pytest
 
 from modgudr.broker.app import SHUTDOWN_GRACE
+from modgudr.broker.docker import cleanup, labels
+from modgudr.broker.docker.builds import NUMBERS_FILE, LastNumbers, SessionBuilds, session_builds
+from modgudr.broker.docker.daemon import Daemon
 from modgudr.broker.docker.identity import AgentSession
+from modgudr.broker.docker.refusal import Refusal
+from modgudr.broker.server import ensure_private_dir
 from tests.support.brokerfx import BrokerEnv, read_audit, running, wait_for
 from tests.support.dockerfx import (
     INSTALL_ID,
@@ -138,16 +144,15 @@ def removed(env: BrokerEnv) -> list[dict[str, object]]:
     return [r for r in records(env, "docker.resource") if r["action"] == "remove"]
 
 
+def passes(daemon: FakeDaemon) -> int:
+    """How many passes of the cleanup have begun: each lists all containers of the install id."""
+    return sum("/containers/json?" in line and "owner" not in line for line in daemon.lines)
+
+
 async def two_passes(daemon: FakeDaemon) -> None:
     """Wait until the cleanup has listed everything twice more."""
-
-    def passes() -> int:
-        return sum(
-            "/containers/json?" in line and "modgudr.owner" not in line for line in daemon.lines
-        )
-
-    before = passes()
-    await wait_for(lambda: passes() >= before + 2)
+    before = passes(daemon)
+    await wait_for(lambda: passes(daemon) >= before + 2)
 
 
 async def test_an_ended_session_leaves_nothing(
@@ -335,3 +340,317 @@ async def test_followed_logs_are_closed(
                 await broker.shutdown()
             assert await client.closed()
             assert deletes(daemon) == []
+
+
+# --- built images --------------------------------------------------------------------------------
+
+NAME = "shop-server:local"
+#: Containers that the broker did not create.
+BROKEN = "bbbb" + "1" * 60
+BY_HAND = "hhhh" + "2" * 60
+
+
+def image(number: int) -> str:
+    return f"sha256:{number:064x}"
+
+
+def stage(session: AgentSession) -> dict[str, str]:
+    """The marks of a stage that the session built in the profile `shared`."""
+    return labels.stage_marks(INSTALL_ID, session, "shared")
+
+
+def done(session: AgentSession, number: int, name: str = NAME) -> dict[str, str]:
+    """The marks of a finished build's image."""
+    return {**stage(session), **labels.done_marks(name, number)}
+
+
+def ids(items: list[dict[str, Any]]) -> list[str]:
+    return [item["Id"] for item in items]
+
+
+def image_deletes(daemon: FakeDaemon, image_id: str) -> int:
+    return daemon.lines.count(f"DELETE /v1.44/images/{image_id}?noprune=1")
+
+
+def numbers_path(env: BrokerEnv) -> Path:
+    return env.home / "run" / NUMBERS_FILE
+
+
+def write_numbers(env: BrokerEnv, content: bytes) -> Path:
+    """The last numbers, as a broker that ran before left them."""
+    path = numbers_path(env)
+    ensure_private_dir(path.parent, uid=os.getuid(), warn=pytest.fail)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(content)
+    return path
+
+
+def numbers(sessions: dict[str, dict[str, dict[str, int]]]) -> bytes:
+    return json.dumps({"version": 1, "sessions": sessions}).encode()
+
+
+async def builds_of(env: BrokerEnv, session: AgentSession) -> SessionBuilds:
+    """What steps 07 and 08 see of the session's builds."""
+    daemon = Daemon(env.config.user_home / "docker.sock")
+    return await session_builds(daemon, LastNumbers(env.home / "run"), INSTALL_ID, session.key)
+
+
+async def test_a_session_with_images_only_leaves_none(
+    env: BrokerEnv,
+    daemon: FakeDaemon,
+    engine: FakeEngine,
+    sessions: FakeSessions,
+    a: AgentSession,
+    b: AgentSession,
+) -> None:
+    # The parent is listed first, and goes only after its child.
+    parent, child, other = image(1), image(2), image(3)
+    engine.add_image(parent, stage(a))
+    engine.add_image(child, done(a, 5), parent=parent)
+    engine.add_image(other, done(a, 6, "shop-relay:local"))
+    theirs, foreign, plain = image(4), image(5), image(6)
+    engine.add_image(theirs, done(b, 7))
+    engine.add_image(foreign, {**done(a, 8), labels.IMAGE_BROKER: "f" * 32})
+    engine.add_image(plain, {})
+    async with running(env):
+        await two_passes(daemon)
+        assert deletes(daemon) == []
+
+        sessions.end(a)
+        await wait_for(lambda: bool(records(env, "docker.session")))
+        await two_passes(daemon)
+    assert ids(engine.images) == [theirs, foreign, plain]
+    assert deletes(daemon) == [
+        f"DELETE /v1.44/images/{parent}?noprune=1",
+        f"DELETE /v1.44/images/{child}?noprune=1",
+        f"DELETE /v1.44/images/{other}?noprune=1",
+        f"DELETE /v1.44/images/{parent}?noprune=1",
+    ]
+    # The parent's first answer was a 409, which is no failure.
+    assert [(r["kind"], r["id"], r["result"]) for r in removed(env)] == [
+        ("image", child, "ok"),
+        ("image", other, "ok"),
+        ("image", parent, "ok"),
+    ]
+    (session,) = records(env, "docker.session")
+    assert (session["sessionKey"], session["removed"]) == (a.key, {"image": 3})
+    assert {r["auditId"] for r in removed(env)} == {session["auditId"]}
+
+
+async def test_a_start_removes_the_images_of_dead_sessions_only(
+    env: BrokerEnv,
+    daemon: FakeDaemon,
+    engine: FakeEngine,
+    sessions: FakeSessions,
+    a: AgentSession,
+    b: AgentSession,
+) -> None:
+    engine.add_image(image(1), done(a, 1))
+    engine.add_image(image(2), done(b, 1))
+    sessions.end(b)
+    async with running(env):
+        await wait_for(lambda: bool(records(env, "docker.session")))
+        await two_passes(daemon)
+    assert ids(engine.images) == [image(1)]
+    (session,) = records(env, "docker.session")
+    assert (session["sessionKey"], session["removed"]) == (b.key, {"image": 1})
+
+
+async def test_a_broken_build_goes_before_the_network(
+    env: BrokerEnv,
+    daemon: FakeDaemon,
+    engine: FakeEngine,
+    sessions: FakeSessions,
+    a: AgentSession,
+) -> None:
+    stage_image = image(1)
+    engine.add_image(stage_image, stage(a))
+    async with running(env):
+        assert (await create(env)).status == 201
+        network = labels.network_name(a, "shared")
+        engine.started(BROKEN, stage(a), image=stage_image, network=network)
+        # The same marks on the default network: the developer started it by hand.
+        engine.started(BY_HAND, stage(a), image=stage_image, network="bridge")
+        expected = [
+            f"DELETE /v1.44/containers/{BROKEN}?force=1&v=1",
+            *removals(engine, a.key),
+            f"DELETE /v1.44/images/{stage_image}?noprune=1",
+        ]
+        await two_passes(daemon)
+
+        sessions.end(a)
+        await wait_for(lambda: bool(records(env, "docker.session")))
+        await two_passes(daemon)
+    assert deletes(daemon) == expected
+    assert BROKEN not in ids(engine.containers)
+    assert BY_HAND in ids(engine.containers)
+    assert stage_image in ids(engine.images)
+    kinds = ["build", "workload", "ingress", "door", "door", "exit", "network", "network"]
+    assert [(r["kind"], r["result"]) for r in removed(env)] == [(kind, "ok") for kind in kinds]
+    (session,) = records(env, "docker.session")
+    assert session["removed"] == {
+        "build": 1,
+        "workload": 1,
+        "ingress": 1,
+        "door": 2,
+        "exit": 1,
+        "network": 2,
+    }
+
+
+async def test_a_container_started_by_hand_keeps_its_image(
+    env: BrokerEnv,
+    daemon: FakeDaemon,
+    engine: FakeEngine,
+    sessions: FakeSessions,
+    a: AgentSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cleanup, "IMAGE_INTERVAL", 0.3)
+    held, free = image(1), image(2)
+    engine.add_image(held, done(a, 1))
+    engine.add_image(free, done(a, 1, "shop-relay:local"))
+    engine.started(BY_HAND, done(a, 1), image=held, network="bridge")
+    async with running(env):
+        sessions.end(a)
+        await wait_for(lambda: bool(records(env, "docker.session")))
+        # The end asked for it twice; then again, twice, after the record.
+        await wait_for(lambda: image_deletes(daemon, held) >= 4, timeout=30)
+        assert BY_HAND in ids(engine.containers)
+        assert held in ids(engine.images)
+        (first,) = records(env, "docker.session")
+        assert first["removed"] == {"image": 1}
+
+        engine.containers[:] = [c for c in engine.containers if c["Id"] != BY_HAND]
+        await wait_for(lambda: held not in ids(engine.images), timeout=30)
+        await wait_for(lambda: len(records(env, "docker.session")) == 2)
+    assert not [line for line in deletes(daemon) if "/containers/" in line]
+    assert [(r["id"], r["result"]) for r in removed(env)] == [(free, "ok"), (held, "ok")]
+    second = records(env, "docker.session")[1]
+    assert (second["sessionKey"], second["removed"]) == (a.key, {"image": 1})
+
+
+async def test_images_are_listed_once_when_nothing_was_built(
+    env: BrokerEnv, daemon: FakeDaemon, engine: FakeEngine
+) -> None:
+    async with running(env):
+        assert (await create(env)).status == 201
+        await wait_for(lambda: passes(daemon) >= 20, timeout=30)
+    assert len([line for line in daemon.lines if line.startswith("GET /v1.44/images/json?")]) == 1
+
+
+async def test_an_older_image_never_becomes_the_newest(
+    env: BrokerEnv,
+    daemon: FakeDaemon,
+    engine: FakeEngine,
+    a: AgentSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cleanup, "IMAGE_INTERVAL", 0.3)
+    older, newer = image(1), image(2)
+    engine.add_image(older, done(a, 1))
+    engine.add_image(newer, done(a, 2))
+    engine.started(BY_HAND, done(a, 1), image=older, network="bridge")
+    async with running(env):
+        # The first pass finds the older image superseded, and a container holds it.
+        await wait_for(lambda: image_deletes(daemon, older) >= 1, timeout=30)
+        assert [b.id for b in (await builds_of(env, a)).newest.values()] == [newer]
+
+        # Removed outside the broker.
+        engine.images[:] = [i for i in engine.images if i["Id"] != newer]
+        found = await builds_of(env, a)
+        assert found.newest == {}
+        assert [b.id for b in found.superseded] == [older]
+        assert found.last == {("shared", NAME): 2}
+
+        engine.containers[:] = [c for c in engine.containers if c["Id"] != BY_HAND]
+        await wait_for(lambda: older not in ids(engine.images), timeout=30)
+    assert image_deletes(daemon, newer) == 0
+    assert json.loads(numbers_path(env).read_bytes()) == {
+        "version": 1,
+        "sessions": {a.key: {"shared": {NAME: 2}}},
+    }
+    assert stat.S_IMODE(numbers_path(env).stat().st_mode) == 0o600
+    assert records(env, "docker.session") == []
+
+
+async def test_the_last_numbers_of_ended_sessions_are_dropped(
+    env: BrokerEnv,
+    daemon: FakeDaemon,
+    engine: FakeEngine,
+    sessions: FakeSessions,
+    a: AgentSession,
+    b: AgentSession,
+) -> None:
+    path = write_numbers(env, numbers({a.key: {"shared": {NAME: 3}}, b.key: {"shared": {NAME: 4}}}))
+    sessions.end(b)
+    async with running(env):
+        await wait_for(lambda: b.key not in json.loads(path.read_bytes())["sessions"])
+        written = path.stat().st_ino
+        await two_passes(daemon)
+        # Nothing changed, so nothing was written.
+        assert path.stat().st_ino == written
+    assert json.loads(path.read_bytes()) == {
+        "version": 1,
+        "sessions": {a.key: {"shared": {NAME: 3}}},
+    }
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert [p.name for p in path.parent.iterdir() if p.name.startswith(".tmp-")] == []
+
+
+BROKEN_FILES = [
+    pytest.param(b"{not json", False, id="not-json"),
+    pytest.param(
+        json.dumps({"version": 1, "sessions": {"key-a": {"shared": {NAME: "1"}}}}).encode(),
+        False,
+        id="not-a-number",
+    ),
+    pytest.param(numbers({"key-a": {"shared": {NAME: 1}}}), True, id="read-only"),
+]
+
+
+@pytest.mark.parametrize(("content", "read_only"), BROKEN_FILES)
+async def test_a_broken_numbers_file_is_a_500_with_its_path(
+    env: BrokerEnv,
+    daemon: FakeDaemon,
+    engine: FakeEngine,
+    a: AgentSession,
+    content: bytes,
+    read_only: bool,
+) -> None:
+    # Higher than the file's: the number has to be written.
+    engine.add_image(image(1), done(a, 2))
+    path = write_numbers(env, content)
+    if read_only:
+        path.parent.chmod(0o500)
+    try:
+        with pytest.raises(Refusal) as refused:
+            await builds_of(env, a)
+    finally:
+        path.parent.chmod(0o700)
+    assert (refused.value.status, refused.value.rule) == (500, "build")
+    assert f" {path} cannot be " in str(refused.value)
+    assert path.read_bytes() == content
+    assert [p.name for p in path.parent.iterdir()] == [NUMBERS_FILE]
+
+
+async def test_without_the_numbers_file_superseded_images_stay(
+    env: BrokerEnv,
+    daemon: FakeDaemon,
+    engine: FakeEngine,
+    sessions: FakeSessions,
+    a: AgentSession,
+    b: AgentSession,
+) -> None:
+    engine.add_image(image(1), done(a, 1))
+    engine.add_image(image(2), done(a, 2))
+    engine.add_image(image(3), done(b, 1))
+    path = write_numbers(env, b"{not json")
+    sessions.end(b)
+    async with running(env):
+        await wait_for(lambda: bool(records(env, "docker.session")))
+        await two_passes(daemon)
+    # What the ended session had goes all the same.
+    assert ids(engine.images) == [image(1), image(2)]
+    assert path.read_bytes() == b"{not json"

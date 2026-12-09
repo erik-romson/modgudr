@@ -9,6 +9,7 @@ import secrets
 from collections.abc import AsyncGenerator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from enum import Enum
 from ipaddress import IPv4Network, IPv6Network
 
 from pydantic import BaseModel, TypeAdapter
@@ -45,6 +46,19 @@ from .refusal import Refusal
 ISOLATED = {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}
 #: The kind of a network in the audit. A container's kind is its role.
 NETWORK = "network"
+#: The kind of a built image in the audit.
+IMAGE = "image"
+#: The kind of a container that a broken build left: it has no role.
+BUILD = "build"
+
+
+class ImageRemoval(Enum):
+    """What came of the removal of an image."""
+
+    REMOVED = "removed"
+    #: The daemon keeps it (409): a container or a child image uses it. That is no failure.
+    USED = "used"
+    FAILED = "failed"
 
 
 class _Created(BaseModel):
@@ -176,6 +190,19 @@ class Resources:
         except DaemonError:
             return False
         return True
+
+    async def remove_image(self, image_id: str, audit_id: str) -> ImageRemoval:
+        """Remove an image by its id, never by force. Its parents stay, as they are the cache of
+        the session's next builds."""
+        status: int | None = None
+        with contextlib.suppress(DaemonError):
+            status, _ = await self._daemon.ask("DELETE", f"/images/{image_id}", [("noprune", "1")])
+        if status == 409:
+            return ImageRemoval.USED
+        # 404: it is gone already.
+        removed = status in (200, 404)
+        await self._record("remove", IMAGE, image_id, audit_id, ok=removed)
+        return ImageRemoval.REMOVED if removed else ImageRemoval.FAILED
 
     def forget(self, key: str) -> None:
         """The session with this key has ended and nothing of it is left."""
