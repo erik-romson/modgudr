@@ -290,6 +290,16 @@ async def test_the_docker_socket_sits_beside_the_agent_socket(shortdir: Path) ->
     assert not path.exists()
 
 
+async def test_the_docker_front_gets_the_private_run_folder(shortdir: Path) -> None:
+    env = make_docker_env(shortdir)
+    async with running(env) as broker:
+        docker = broker._docker
+        assert docker is not None
+        # Where a build's context files go.
+        assert docker.run_dir == env.home / "run"
+        assert stat.S_IMODE(os.lstat(docker.run_dir).st_mode) == 0o700
+
+
 async def test_without_a_docker_policy_there_is_no_docker_socket(shortdir: Path) -> None:
     env = make_env(shortdir)
     async with running(env):

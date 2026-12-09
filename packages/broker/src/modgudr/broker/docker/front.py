@@ -14,6 +14,7 @@ import logging
 import time
 from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
 
 from ..audit import AuditUnavailable, AuditWriter, new_audit_id
@@ -160,8 +161,11 @@ class DockerFront:
         install_id: str,
         credentials: RegistryCredentials,
         exit_hosts: Mapping[str, Sequence[str]] | None,
+        run_dir: Path,
     ) -> None:
         """`exit_hosts` is for tests: the `hosts` of every exit."""
+        #: The broker's private folder, where a build's context files go.
+        self.run_dir = run_dir
         self._credentials = credentials
         self._policy = policy
         self._trust = trust
@@ -415,7 +419,7 @@ class DockerFront:
         self, refusal: Refusal, audit_id: str, fields: Mapping[str, object]
     ) -> Refusal:
         """Write the one record of a refused request. Without it the answer is 503."""
-        if refusal.status == 502:
+        if refusal.status in (500, 502):
             kind = "failed"
         else:
             kind = "denied" if refusal.status in (403, 404) else "bad_request"

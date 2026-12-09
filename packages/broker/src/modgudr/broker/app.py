@@ -511,6 +511,7 @@ class Broker:
                     policy=self.policy, secrets=self.secrets, check_session=self.check_session
                 ),
                 exit_hosts=config.docker_exit_hosts,
+                run_dir=run_dir,
             )
             channels.append((Channel.DOCKER, config.docker_socket, self._docker.handle))
         for channel, path, handler in channels:

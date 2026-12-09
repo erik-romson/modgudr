@@ -14,6 +14,7 @@ from modgudr.broker.app import Broker
 from modgudr.broker.audit import AuditUnavailable
 from modgudr.broker.docker import front
 from modgudr.broker.docker.daemon import MAX_ANSWER
+from modgudr.broker.docker.refusal import Refusal
 from tests.support.brokerfx import BrokerEnv, read_audit, running, wait_for
 from tests.support.dockerfx import (
     INSTALL_ID,
@@ -440,6 +441,24 @@ async def test_without_a_decision_record_nothing_is_forwarded(
     answer = await client.request("GET", "/_ping")
     assert (answer.status, answer.message) == (503, "modgudr: the audit log cannot be written")
     assert daemon.connects == 0
+
+
+async def test_a_refusal_with_500_is_recorded_as_failed(
+    monkeypatch: pytest.MonkeyPatch, env: BrokerEnv, daemon: FakeDaemon, client: Client
+) -> None:
+    # A build context that cannot be stored is the broker's own failure, like a 502.
+    message = "modgudr: the broker cannot store the build context: No space left on device"
+
+    def full(query: object) -> Refusal:
+        return Refusal(500, "build", message)
+
+    monkeypatch.setattr(front, "check_query", full)
+    answer = await client.request("POST", "/v1.47/containers/create", b"{}")
+    assert (answer.status, answer.message) == (500, message)
+    (record,) = refusals(env)
+    assert (record["type"], record["rule"], record["status"]) == ("failed", "build", 500)
+    assert record["message"] == message
+    assert records(env, "decision") == []
 
 
 async def test_while_the_audit_is_degraded_every_request_gets_503(
