@@ -21,7 +21,7 @@ from ..policy.model import (
     parse_size,
 )
 from .addresses import PRIVATE_RANGES
-from .images import ImageRef, is_registry, parse_image
+from .images import DEFAULT_REGISTRY, ImageRef, is_registry, parse_image
 
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _DNS_RE = re.compile(rf"{_DNS_LABEL}(?:\.{_DNS_LABEL})*")
@@ -96,6 +96,24 @@ def _pinned_image(value: object) -> ImageRef:
     return image
 
 
+def _build_name(value: object) -> str:
+    """`name:tag` as Docker shows it: no registry, no digest."""
+    if not isinstance(value, str):
+        raise ValueError("expected a build name such as shop-server:local")
+    image = parse_image(value)
+    if (
+        image.tag is None
+        or image.digest is not None
+        or image.registry != DEFAULT_REGISTRY
+        # `parse_image` gives one value for `shop:local` and `docker.io/library/shop:local`.
+        or f"{image.familiar}:{image.tag}" != value
+    ):
+        raise ValueError(
+            f"{value!r} is not a build name: write it as name:tag, with no registry and no digest"
+        )
+    return value
+
+
 def _registry(value: str) -> str:
     if not is_registry(value):
         raise ValueError(f"invalid registry {value!r}: expected host[:port]")
@@ -115,10 +133,24 @@ Cidr = Annotated[IPv4Network, BeforeValidator(_cidr)]
 PrivateCidr = Annotated[IPv4Network, BeforeValidator(_cidr), AfterValidator(_private_cidr)]
 PinnedImage = Annotated[ImageRef, BeforeValidator(_pinned_image)]
 Registry = Annotated[str, AfterValidator(_registry)]
+BuildName = Annotated[str, BeforeValidator(_build_name)]
 UserPath = Annotated[str, AfterValidator(_user_path)]
 HostPort = Annotated[int, Field(strict=True, ge=1024, le=65535)]
 Cpus = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 Flag = Annotated[bool, Field(strict=True)]
+
+
+class DockerBuilds(_Model):
+    """The company file's `docker.builds`: the limits of one build. All keys are required."""
+
+    maxContext: int
+    timeoutMinutes: PosInt
+    maxImages: PosInt
+
+    @field_validator("maxContext", mode="before")
+    @classmethod
+    def _size(cls, value: object) -> int:
+        return parse_size(value)
 
 
 class DockerCeiling(_Model):
@@ -134,6 +166,8 @@ class DockerCeiling(_Model):
     publishLan: Flag = False
     egressToTargets: Flag = False
     forwarderImage: PinnedImage
+    #: None: every build is refused.
+    builds: DockerBuilds | None = None
 
     @field_validator("memory", mode="before")
     @classmethod
@@ -149,6 +183,7 @@ class Profile(_Model):
     ports: tuple[HostPort, ...] = ()
     publish: Literal["loopback", "lan"] = "loopback"
     sealed: Flag = False
+    builds: tuple[BuildName, ...] = ()
     memory: int | None = None
     cpus: Cpus | None = None
 
@@ -227,6 +262,13 @@ def check_profile(
                 f"egress: {entry} is the host of a target; "
                 "the company's docker.egressToTargets is false"
             )
+    if profile.builds and profile.sealed:
+        problems.append("builds: a sealed profile may not build images")
+    if profile.builds and ceiling.builds is None:
+        problems.append("builds: needs the company's docker.builds")
+    for name in profile.builds:
+        if any(f"{image.familiar}:{image.tag}" == name for image in profile.images):
+            problems.append(f"builds: {name} is the name and tag of one of the profile's images")
     if profile.memory is not None and profile.memory > ceiling.memory:
         problems.append(
             f"memory: {profile.memory} bytes is over the company's limit of {ceiling.memory} bytes"

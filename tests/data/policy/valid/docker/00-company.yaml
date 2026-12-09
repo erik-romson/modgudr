@@ -46,4 +46,5 @@ docker:
   cpus: 2
   publishLan: false
   egressToTargets: false
+  builds: {maxContext: 512MiB, timeoutMinutes: 30, maxImages: 4}
   forwarderImage: docker.io/library/python:3.13-alpine@sha256:11a4a60b518bf24989d481468076e5d5982884626aed9faeb35b8576fcd223e1

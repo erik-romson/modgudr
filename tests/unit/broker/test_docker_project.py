@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from modgudr.broker.docker.model import DockerBuilds, DockerCeiling
+from modgudr.broker.docker.profiles import project_problems
 from modgudr.broker.docker.project import (
     MAX_BYTES,
     Fstat,
@@ -180,3 +182,40 @@ def test_hash_and_profiles_come_from_one_read(repo: Path) -> None:
     assert found.sha256 == hashlib.sha256(found.content).hexdigest()
     assert found.content == rewritten
     assert list(found.profiles) == ["other"]
+
+
+BUILDS = f"""\
+profiles:
+  shop:
+    images: [postgres:17@{DIGEST}]
+    builds: ["shop-server:local", "shop-relay:local"]
+""".encode()
+
+
+def test_a_profile_with_builds_is_read(repo: Path) -> None:
+    _write(repo, BUILDS)
+    found = read_project_file(repo, uid=os.getuid())
+    assert found is not None
+    assert found.profiles["shop"].builds == ("shop-server:local", "shop-relay:local")
+
+
+def test_builds_are_over_the_ceiling_without_the_company_builds(repo: Path) -> None:
+    _write(repo, BUILDS)
+    found = read_project_file(repo, uid=os.getuid())
+    assert found is not None
+    ceiling = DockerCeiling.model_validate(
+        {
+            "registries": ["docker.io"],
+            "maxContainers": 6,
+            "memory": "4GiB",
+            "cpus": 2,
+            "forwarderImage": f"python:3.13-alpine@{DIGEST}",
+        }
+    )
+    [problem] = project_problems(found, ceiling, None)
+    assert problem.startswith("profile 'shop': builds: ")
+    builds = DockerBuilds.model_validate(
+        {"maxContext": "1KiB", "timeoutMinutes": 30, "maxImages": 4}
+    )
+    with_builds = ceiling.model_copy(update={"builds": builds})
+    assert project_problems(found, with_builds, None) == []

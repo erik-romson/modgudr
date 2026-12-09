@@ -120,6 +120,39 @@ def select_profile(
     return matches[0], profiles[matches[0]]
 
 
+def build_name(profiles: Mapping[str, Profile], ref: str) -> tuple[str, str] | None:
+    """The profile's name and the build name, as the profile writes it, that `ref` means; None when
+    it means none. A reference without a tag means `latest`, and one with a digest is never a build
+    name. Raises ProfileRefused when two profiles have the name, or when another profile lists an
+    image with that name and tag."""
+    try:
+        wanted = parse_image(ref)
+    except ValueError:
+        return None
+    if wanted.digest is not None:
+        return None
+    tag = wanted.tag or _DEFAULT_TAG
+    found: list[tuple[str, str]] = []
+    for profile_name, profile in profiles.items():
+        for name in profile.builds:
+            built = parse_image(name)
+            if built.name == wanted.name and built.tag == tag:
+                found.append((profile_name, name))
+    if not found:
+        return None
+    owners = {profile_name for profile_name, _ in found}
+    if len(owners) > 1:
+        names = ", ".join(repr(owner) for owner in sorted(owners))
+        raise ProfileRefused(f"the profiles {names} all build {ref}")
+    for profile_name, profile in profiles.items():
+        if profile_name not in owners and _listed(profile, wanted):
+            raise ProfileRefused(
+                f"the profile {found[0][0]!r} builds {ref}, and the profile {profile_name!r} "
+                "lists it as an image"
+            )
+    return found[0]
+
+
 def listed_image(profiles: Mapping[str, Profile], wanted: ImageRef) -> ImageRef | None:
     """The image that `wanted` means in whichever profile lists it, for the requests that choose no
     profile: a pull and an image inspect. None when no profile lists it. Raises ProfileRefused when

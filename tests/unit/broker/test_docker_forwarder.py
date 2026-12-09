@@ -4,6 +4,7 @@ import ast
 import json
 import queue
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -270,6 +271,36 @@ def test_a_route_that_does_not_resolve(start: Start) -> None:
     forwarder = start(_exit(listen, 443, {"h": ["EAI_NONAME"]}))
     _closed_at_once(forwarder.connect(listen))
     assert forwarder.log()["result"] == "unresolved"
+
+
+def test_a_destination_that_resets_is_logged_as_relayed_with_the_reason(start: Start) -> None:
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+
+    def reset() -> None:
+        connection, _ = server.accept()
+        received = 0
+        while received < 100:
+            received += len(connection.recv(100 - received))
+        # A zero linger makes the close send a reset instead of a finish.
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        connection.close()
+
+    threading.Thread(target=reset, daemon=True).start()
+    try:
+        listen = _free_port()
+        forwarder = start(_exit(listen, server.getsockname()[1], {"h": ["127.0.0.1"]}))
+        with forwarder.connect(listen) as connection:
+            connection.sendall(b"x" * 100)
+            # The forwarder half-closes towards the client once the destination is gone.
+            assert connection.recv(1) == b""
+        line = forwarder.log()
+    finally:
+        server.close()
+    assert line["result"] == "relayed"
+    assert line["reason"].startswith("destination: ")
+    assert line["bytes"] == 100
 
 
 def test_a_relay_forwards_to_a_different_port(echo: _Echo, start: Start) -> None:

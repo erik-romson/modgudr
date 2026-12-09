@@ -122,14 +122,19 @@ def dial(mode, host, port, entry):
         return None
 
 
-def pass_on(source, sink, passed):
-    # One direction. Its end, however it comes, reaches the sink as a half-close.
+def pass_on(source, sink, passed, entry, sides):
+    # One direction. Its end, however it comes, reaches the sink as a half-close. A broken
+    # connection is not a failure of the relay: the entry stays `relayed`, with the reason.
     try:
         while data := source.recv(65536):
-            sink.sendall(data)
+            try:
+                sink.sendall(data)
+            except OSError as error:
+                entry["reason"] = entry["reason"] or f"{sides[1]}: {error}"
+                break
             passed.append(len(data))
-    except OSError:
-        pass
+    except OSError as error:
+        entry["reason"] = entry["reason"] or f"{sides[0]}: {error}"
     try:
         sink.shutdown(socket.SHUT_WR)
     except OSError:
@@ -151,9 +156,11 @@ def handle(mode, client, peer, listen, host, port):
         if server is not None:
             with server:
                 passed = []
-                up = threading.Thread(target=pass_on, args=(client, server, passed))
+                up = threading.Thread(
+                    target=pass_on, args=(client, server, passed, entry, ("client", "destination"))
+                )
                 up.start()
-                pass_on(server, client, passed)
+                pass_on(server, client, passed, entry, ("destination", "client"))
                 up.join()
                 entry["bytes"] = sum(passed)
         # Logged before the close, so the line is out when the peer sees the end.

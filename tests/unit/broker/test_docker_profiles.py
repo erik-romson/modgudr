@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 
 from modgudr.broker.docker.model import DockerCeiling, DockerPolicy, Profile, ScopeConfig
-from modgudr.broker.docker.profiles import ProfileRefused, effective_profiles, select_profile
+from modgudr.broker.docker.profiles import (
+    ProfileRefused,
+    build_name,
+    effective_profiles,
+    select_profile,
+)
 from modgudr.broker.docker.trust import TrustStore
 
 ONE = "sha256:" + "1" * 64
@@ -214,3 +219,52 @@ def test_two_matches_without_a_label_name_both() -> None:
 def test_selection_refused(image: str, label: str | None, message: str) -> None:
     with pytest.raises(ProfileRefused, match=message):
         select_profile(SELECTION, image, label)
+
+
+def _profiles(**profiles: dict[str, object]) -> dict[str, Profile]:
+    return {
+        name: Profile.model_validate({"images": [f"postgres:17@{TWO}"], **keys})
+        for name, keys in profiles.items()
+    }
+
+
+BUILD_NAME_CASES = [
+    ("shop-server:local", ("shop", "shop-server:local")),
+    ("docker.io/library/shop-server:local", ("shop", "shop-server:local")),
+    ("index.docker.io/library/shop-server:local", ("shop", "shop-server:local")),
+    ("acme/shop:local", ("shop", "acme/shop:local")),
+    ("shop-server", None),
+    ("shop-server:other", None),
+    ("shop-server:local@sha256:" + "3" * 64, None),
+    ("postgres:17", None),
+    ("Not A Name", None),
+]
+
+
+@pytest.mark.parametrize(
+    ("ref", "expected"), BUILD_NAME_CASES, ids=[c[0] for c in BUILD_NAME_CASES]
+)
+def test_build_name(ref: str, expected: tuple[str, str] | None) -> None:
+    profiles = _profiles(
+        shop={"builds": ["shop-server:local", "acme/shop:local"]}, other={"builds": []}
+    )
+    assert build_name(profiles, ref) == expected
+
+
+def test_a_reference_without_a_tag_means_latest() -> None:
+    profiles = _profiles(shop={"builds": ["shop-server:latest"]})
+    assert build_name(profiles, "shop-server") == ("shop", "shop-server:latest")
+
+
+def test_one_name_in_two_profiles_is_refused() -> None:
+    profiles = _profiles(shop={"builds": ["a:local"]}, other={"builds": ["a:local"]})
+    with pytest.raises(ProfileRefused) as caught:
+        build_name(profiles, "a:local")
+    assert "'shop'" in str(caught.value) and "'other'" in str(caught.value)
+
+
+def test_a_name_that_another_profile_lists_as_an_image_is_refused() -> None:
+    profiles = _profiles(shop={"builds": ["postgres:17"]}, other={})
+    with pytest.raises(ProfileRefused) as caught:
+        build_name(profiles, "docker.io/library/postgres:17")
+    assert "'shop'" in str(caught.value) and "'other'" in str(caught.value)

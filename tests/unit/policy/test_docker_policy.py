@@ -53,6 +53,9 @@ def test_the_schema_loads(shortdir: Path) -> None:
     assert docker.ceiling.memory == 4 * 1024**3
     assert docker.ceiling.cpus == 2
     assert docker.ceiling.maxContainers == 6
+    builds = docker.ceiling.builds
+    assert builds is not None
+    assert (builds.maxContext, builds.timeoutMinutes, builds.maxImages) == (536870912, 30, 4)
     assert docker.ceiling.deniedCidrs == (IPv4Network("203.0.113.0/24"),)
     assert docker.ceiling.forwarderImage.tag == "3.13-alpine"
     assert docker.registries["registry.example.com"].username == "ci-reader"
@@ -141,6 +144,9 @@ COMPANY_CASES = [
     ("no-registries", "docker.registries", "at least 1"),
     ("unknown-key", "docker.volumes", "unknown key"),
     ("empty", "docker", "valid dictionary"),
+    ("builds-missing-key", "docker.builds.maxImages", "required key is missing"),
+    ("builds-unknown-key", "docker.builds.cache", "unknown key"),
+    ("builds-zero-timeout", "docker.builds.timeoutMinutes", "greater than 0"),
 ]
 
 
@@ -229,3 +235,41 @@ def test_a_denied_wildcard_covers_subdomains_only(shortdir: Path) -> None:
 def test_egress_entries_that_are_refused(egress: str) -> None:
     with pytest.raises(ValueError, match=r"DNS name|host:port"):
         profiles(egress=[egress])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "shop",
+        "docker.io/library/shop:local",
+        "library/shop:local",
+        "ghcr.io/a/b:1",
+        f"shop:local@{DIGEST}",
+        "Shop:local",
+    ],
+)
+def test_build_names_that_are_refused(name: str) -> None:
+    with pytest.raises(ValueError, match=r"builds"):
+        profiles(builds=[name])
+
+
+def test_a_build_name_with_a_namespace_is_accepted() -> None:
+    assert profiles(builds=["acme/shop:local"]).profiles["p"].builds == ("acme/shop:local",)
+
+
+def test_check_profile_and_builds(shortdir: Path) -> None:
+    docker = load(docker_set(shortdir)).docker
+    assert docker is not None
+    without = docker.ceiling.model_copy(update={"builds": None})
+    ok = profiles(builds=["shop:local"]).profiles["p"]
+    assert check_profile(ok, docker.ceiling, None) == []
+    [problem] = check_profile(ok, without, None)
+    assert problem.startswith("builds:") and "docker.builds" in problem
+    sealed = profiles(builds=["shop:local"], sealed=True).profiles["p"]
+    [problem] = check_profile(sealed, docker.ceiling, None)
+    assert problem.startswith("builds:") and "sealed" in problem
+    listed = ProfileSet.model_validate(
+        {"profiles": {"p": {"images": [f"alpine:3.22@{DIGEST}"], "builds": ["alpine:3.22"]}}}
+    ).profiles["p"]
+    [problem] = check_profile(listed, docker.ceiling, None)
+    assert problem.startswith("builds:") and "alpine:3.22" in problem
