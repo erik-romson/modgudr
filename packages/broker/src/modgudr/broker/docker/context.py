@@ -16,7 +16,7 @@ import re
 import tarfile
 import tempfile
 import threading
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO, Self
@@ -119,6 +119,8 @@ class BuildContext:
         #: The size and SHA-256 of the bytes received, for the audit.
         self.size = 0
         self.sha256 = ""
+        #: The size of the new tar, once `finish` has ended it.
+        self._size = 0
         self._received = _new_file(folder)
         try:
             self._written = _new_file(folder)
@@ -228,7 +230,23 @@ class BuildContext:
             self._written.seek(0)
         except OSError as exc:
             raise _unstorable(exc) from exc
+        self._size = size
         return size
+
+    def pieces(self) -> Iterator[bytes]:
+        """The new tar that `finish` ended, from its start, in pieces of at most 1 MiB. The file was
+        just written, so a piece comes from the page cache and is read without a thread. Raises
+        Refusal (500)."""
+        left = self._size
+        while left:
+            try:
+                data = self._written.read(min(left, _PIECE))
+            except OSError as exc:
+                raise _unstorable(exc) from exc
+            if not data:
+                raise _unstorable(OSError("the new tar is shorter than its size"))
+            left -= len(data)
+            yield data
 
 
 def _new_file(folder: Path) -> BinaryIO:

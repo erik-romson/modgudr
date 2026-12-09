@@ -7,7 +7,17 @@ from urllib.parse import parse_qsl
 
 import pytest
 
-from modgudr.broker.docker.builds import CLASSIC, BuildQuery, check_build_query
+from modgudr.broker.docker import builds
+from modgudr.broker.docker.builds import (
+    CLASSIC,
+    BuildPlan,
+    BuildQuery,
+    check_build_query,
+    daemon_query,
+    next_number,
+    output_failed,
+)
+from modgudr.broker.docker.dockerfile import read_dockerfile
 from modgudr.broker.docker.model import Profile
 from modgudr.broker.docker.refusal import Refusal
 
@@ -182,3 +192,107 @@ def test_a_name_that_two_profiles_build_is_refused() -> None:
         check_build_query([("t", "a:b"), ("version", "1")], profiles, OS, ARCH)
     assert caught.value.status == 403
     assert "'other'" in str(caught.value) and "'shop'" in str(caught.value)
+
+
+# --- one build -----------------------------------------------------------------------------------
+
+DOCKERFILE = b"FROM alpine:3.22 AS build\nARG A\nRUN echo $A\nFROM alpine:3.22\n"
+MARKS = {"modgudr.image.state": "building"}
+NETWORK = "modgudr-0123456789ab-shop"
+#: The broker's own keys, which every query ends with.
+OWN = [
+    ("networkmode", NETWORK),
+    ("memory", "1073741824"),
+    ("memswap", "1073741824"),
+    ("cpuperiod", "100000"),
+    ("cpuquota", "150000"),
+]
+DONE = (
+    '{"modgudr.image.build": "7", "modgudr.image.name": "shop-server:local", '
+    '"modgudr.image.state": "done"}'
+)
+START = [("version", "1"), ("rm", "1"), ("forcerm", "1"), ("dockerfile", ".modgudr.Dockerfile")]
+
+DAEMON_QUERY_CASES = [
+    ("plain", PLAIN, [*START, ("labels", DONE), *OWN]),
+    (
+        "every-option",
+        query(target="build", buildargs={"A": "1"}, quiet=True, nocache=True),
+        [
+            *START,
+            ("target", "build"),
+            ("buildargs", '{"A": "1"}'),
+            ("nocache", "1"),
+            ("q", "1"),
+            ("labels", DONE),
+            *OWN,
+        ],
+    ),
+    # A null build argument is left out, as the daemon reads null as not given.
+    ("null-buildarg", query(buildargs={"A": None}), [*START, ("labels", DONE), *OWN]),
+]
+
+
+@pytest.mark.parametrize(
+    ("asked", "expected"),
+    [c[1:] for c in DAEMON_QUERY_CASES],
+    ids=[c[0] for c in DAEMON_QUERY_CASES],
+)
+def test_the_daemons_query(asked: BuildQuery, expected: list[tuple[str, str]]) -> None:
+    plan = BuildPlan(asked, ARCH, 1024**3, 150_000, None)
+    dockerfile = read_dockerfile(DOCKERFILE, SHOP, MARKS, asked.target, asked.buildargs, ARCH)
+    assert daemon_query(plan, dockerfile, 7, NETWORK) == expected
+
+
+NEXT_NUMBER_CASES = [
+    ("first", None, 5_000, 5_000),
+    ("clock-ahead", 3_000, 5_000, 5_000),
+    ("clock-equal", 5_000, 5_000, 5_001),
+    ("clock-behind", 9_000, 5_000, 9_001),
+]
+
+
+@pytest.mark.parametrize(
+    ("last", "clock", "expected"),
+    [c[1:] for c in NEXT_NUMBER_CASES],
+    ids=[c[0] for c in NEXT_NUMBER_CASES],
+)
+def test_the_next_number(
+    monkeypatch: pytest.MonkeyPatch, last: int | None, clock: int, expected: int
+) -> None:
+    monkeypatch.setattr(builds, "time_ns", lambda: clock)
+    assert next_number(last) == expected
+
+
+ID = "sha256:" + "4" * 64
+OUTPUT_FAILED_CASES = [
+    (
+        "succeeded",
+        b'{"stream":"Step 1/1 : FROM x\\n"}\r\n{"aux":{"ID":"%s"}}\r\n'
+        b'{"stream":"Successfully built 444444444444\\n"}\r\n' % ID.encode(),
+        False,
+    ),
+    ("quiet", b'{"stream":"%s\\n"}\r\n' % ID.encode(), False),
+    ("without-line-end", b'{"stream":"done\\n"}', False),
+    (
+        "error-and-detail",
+        b'{"stream":"a"}\r\n{"errorDetail":{"message":"m"},"error":"m"}\r\n',
+        True,
+    ),
+    ("error-only", b'{"error":"m"}\r\n', True),
+    ("detail-only", b'{"errorDetail":{"message":"m"}}\n', True),
+    ("cut-in-a-message", b'{"stream":"a"}\r\n{"stream":"Ste', True),
+    ("nothing", b"", True),
+    ("not-an-object", b'{"stream":"a"}\r\n["a"]\r\n', True),
+    # Only the last message counts.
+    ("an-error-before-the-last", b'{"error":"m"}\r\n{"stream":"b"}\r\n', False),
+]
+
+
+@pytest.mark.parametrize(
+    ("tail", "failed"),
+    [c[1:] for c in OUTPUT_FAILED_CASES],
+    ids=[c[0] for c in OUTPUT_FAILED_CASES],
+)
+def test_whether_the_output_says_that_the_build_failed(tail: bytes, failed: bool) -> None:
+    assert output_failed(tail) is failed

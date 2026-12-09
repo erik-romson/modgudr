@@ -58,9 +58,15 @@ async def read_message(reader: asyncio.StreamReader, *, head_only: bool = False)
     first, *lines = raw[:-4].decode("latin-1").split("\r\n")
     headers = [(name, value) for name, _, value in (line.partition(": ") for line in lines)]
     message = Message(first, headers)
-    if head_only:
-        return message
+    if not head_only:
+        await read_rest(reader, message)
+    return message
+
+
+async def read_rest(reader: asyncio.StreamReader, message: Message) -> None:
+    """Read the body of a message whose head was read, into `message.body`."""
     length = message.header("Content-Length")
+    first = message.first
     if message.header("Transfer-Encoding") == "chunked":
         while size := int(await reader.readline(), 16):
             message.body += await reader.readexactly(size)
@@ -70,7 +76,6 @@ async def read_message(reader: asyncio.StreamReader, *, head_only: bool = False)
         message.body = await reader.readexactly(int(length))
     elif first.startswith("HTTP/") and message.status >= 200:
         message.body = await reader.read()
-    return message
 
 
 # --- the daemon ----------------------------------------------------------------------------------
@@ -114,15 +119,22 @@ class FakeDaemon:
     #: Asked for a handler when nothing is scripted for the method and path.
     otherwise: Callable[[str, str], Handler | None] | None = None
     _script: dict[tuple[str, str], Handler] = field(default_factory=dict[tuple[str, str], Handler])
+    #: Answered after the head, before the body is read: the handler reads it, or not.
+    _early: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
 
     @property
     def lines(self) -> list[str]:
         """`<method> <target>` of every request."""
         return [request.first.removesuffix(" HTTP/1.1") for request in self.requests]
 
-    def on(self, method: str, path: str, handler: Handler) -> None:
-        """Answer `path` (without version and query) with `handler` from now on."""
+    def on(self, method: str, path: str, handler: Handler, *, early: bool = False) -> None:
+        """Answer `path` (without version and query) with `handler` from now on. `early`: call it
+        after the head, before the body is read; `read_rest` reads the body."""
         self._script[(method, path)] = handler
+        if early:
+            self._early.add((method, path))
+        else:
+            self._early.discard((method, path))
 
     def reply(
         self,
@@ -176,7 +188,8 @@ class FakeDaemon:
         if path == "/version":
             api = {"ApiVersion": self.api_version, "MinAPIVersion": "1.40"}
             engine = {"Name": "Engine", "Version": "29.10.1", "Details": dict(api)}
-            return self.answer({"Version": "29.10.1", "Components": [engine], **api})
+            platform = {"Os": "linux", "Arch": "arm64"}
+            return self.answer({"Version": "29.10.1", "Components": [engine], **api, **platform})
         if path == "/info":
             return self.answer({"OSType": "linux", "ServerVersion": "29.10.1"})
         return self.answer({"message": "page not found"}, 404)
@@ -184,14 +197,16 @@ class FakeDaemon:
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.connects += 1
         try:
-            request = await read_message(reader)
+            request = await read_message(reader, head_only=True)
             if request is None:
                 return
-            self.requests.append(request)
             method, target, _ = request.first.split(" ")
             path = target.partition("?")[0]
             if path.startswith("/v1."):
                 path = "/" + path.split("/", 2)[2]
+            if (method, path) not in self._early:
+                await read_rest(reader, request)
+            self.requests.append(request)
             handler = self._script.get((method, path))
             if handler is None and self.otherwise is not None:
                 handler = self.otherwise(method, path)

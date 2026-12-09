@@ -15,6 +15,7 @@ from modgudr.broker.docker.create import (
     CreatePlan,
     check_create,
     check_query,
+    default_limits,
 )
 from modgudr.broker.docker.model import DockerCeiling, Profile
 from modgudr.broker.docker.refusal import Refusal
@@ -503,6 +504,30 @@ def test_limits(image: str, given: dict[str, int], memory: int, cpus: float) -> 
     config = host(accepted(image, HostConfig=given))
     assert (config["Memory"], config["MemorySwap"]) == (memory, memory)
     assert config["NanoCpus"] == cpus * 10**9
+
+
+DEFAULT_LIMITS_CASES = [
+    ("the-company's", "web", (4 * GIB, 2.0)),
+    ("the-profile's-own", "small", (GIB, 0.5)),
+    ("own-cpus-only", "cpus", (4 * GIB, 1.5)),
+    ("own-memory-only", "memory", (GIB // 2, 2.0)),
+]
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected"),
+    [case[1:] for case in DEFAULT_LIMITS_CASES],
+    ids=[case[0] for case in DEFAULT_LIMITS_CASES],
+)
+def test_the_default_limits_of_creates_and_builds(
+    profile: str, expected: tuple[int, float]
+) -> None:
+    profiles = {
+        **PROFILES,
+        "cpus": Profile.model_validate({"images": [f"alpine:3.22@{D}"], "cpus": 1.5}),
+        "memory": Profile.model_validate({"images": [f"alpine:3.22@{D}"], "memory": "512MiB"}),
+    }
+    assert default_limits(profiles[profile], CEILING) == expected
 
 
 def test_limits_above_the_profiles_own() -> None:

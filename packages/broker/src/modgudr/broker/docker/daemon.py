@@ -17,6 +17,7 @@ from .http import (
     HttpError,
     Response,
     encode_request,
+    encode_request_head,
     header_values,
     iter_body,
     read_response,
@@ -110,6 +111,40 @@ class Upstream:
         with _daemon_errors():
             self._writer.write(encoded)
             await self._writer.drain()
+        return await self._answer(method, upgrade=upgrade)
+
+    async def send(self, head: bytes, body: Iterable[bytes]) -> Response:
+        """Send a `POST` made by `encode_request_head`, with its body in pieces, and read the head
+        of its answer, also one that comes before the whole body is sent. Raises DaemonError, and
+        what `body` raises."""
+        sending = asyncio.create_task(self._send(head, body))
+        answering = asyncio.create_task(self._answer("POST"))
+        try:
+            await asyncio.wait((sending, answering), return_when=asyncio.FIRST_COMPLETED)
+            if not answering.done():
+                sending.result()
+            return await answering
+        finally:
+            sending.cancel()
+            answering.cancel()
+            await asyncio.gather(sending, answering, return_exceptions=True)
+
+    async def _send(self, head: bytes, body: Iterable[bytes]) -> None:
+        """Write the request. A daemon that stops reading ends it: its answer says why."""
+        try:
+            self._writer.write(head)
+            await self._writer.drain()
+        except OSError:
+            return
+        for data in body:
+            try:
+                self._writer.write(data)
+                await self._writer.drain()
+            except OSError:
+                return
+
+    async def _answer(self, method: str, *, upgrade: bool = False) -> Response:
+        with _daemon_errors():
             response = await read_response(self._reader, method)
         if response is None:
             raise DaemonError("the Docker daemon closed the connection")
@@ -148,6 +183,18 @@ def own_request(
     if body is None and method == "POST":
         body = b""
     return encode_request(method, f"/v{format_version(MIN_API)}{path}", query, headers, body)
+
+
+def own_head(
+    method: str,
+    path: str,
+    query: Iterable[tuple[str, str]],
+    headers: Iterable[tuple[str, str]],
+    length: int,
+) -> bytes:
+    """The head of a request of the broker's own whose body of `length` bytes is sent after it."""
+    version = format_version(MIN_API)
+    return encode_request_head(method, f"/v{version}{path}", query, headers, length)
 
 
 class Daemon:

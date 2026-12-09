@@ -169,15 +169,31 @@ def encode_request(
 ) -> bytes:
     """A request to the daemon, for a connection that carries only this one. `upgrade` asks for a
     raw stream."""
+    length = None if body is None else len(body)
+    head = encode_request_head(method, path, query, headers, length, upgrade=upgrade)
+    return head + (body or b"")
+
+
+def encode_request_head(
+    method: str,
+    path: str,
+    query: Iterable[tuple[str, str]] = (),
+    headers: Iterable[tuple[str, str]] = (),
+    length: int | None = None,
+    *,
+    upgrade: bool = False,
+) -> bytes:
+    """The head of `encode_request`, for a body of `length` bytes that the caller sends after it.
+    None: the request has no body."""
     target = quote(path, safe="/:@")
     encoded = urlencode(list(query))
     if encoded:
         target += f"?{encoded}"
     connection = UPGRADE if upgrade else (("Connection", "close"),)
     lines = [("Host", "docker"), *headers, *connection]
-    if body is not None:
-        lines.append(("Content-Length", str(len(body))))
-    return _encode_head(f"{method} {target} HTTP/1.1", lines) + (body or b"")
+    if length is not None:
+        lines.append(("Content-Length", str(length)))
+    return _encode_head(f"{method} {target} HTTP/1.1", lines)
 
 
 def encode_response_head(status: int, reason: str, headers: Iterable[tuple[str, str]]) -> bytes:

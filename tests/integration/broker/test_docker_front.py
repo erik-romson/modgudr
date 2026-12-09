@@ -233,7 +233,7 @@ async def test_continue_is_sent_only_after_the_head_is_allowed(
     await client.send(b"{}")
     assert (await client.receive()).status == 200
     assert daemon.requests[-1].body == b"{}"
-    await client.send(head("POST /v1.47/build HTTP/1.1", *expect))
+    await client.send(head("POST /v1.47/commit HTTP/1.1", *expect))
     assert (await client.receive()).status == 403
     assert await client.closed()
 
@@ -370,12 +370,12 @@ async def test_the_version_is_asked_again_after_the_daemon_was_away(
 async def test_a_route_that_is_not_allowed(
     env: BrokerEnv, daemon: FakeDaemon, client: Client
 ) -> None:
-    answer = await client.request("POST", "/v1.47/build", b"tar")
+    answer = await client.request("POST", "/v1.47/commit", b"tar")
     assert answer.status == 403
-    assert answer.message == "modgudr: POST /build is not allowed through docker.sock"
+    assert answer.message == "modgudr: POST /commit is not allowed through docker.sock"
     (record,) = refusals(env)
     assert (record["type"], record["layer"], record["rule"]) == ("denied", "docker", "route")
-    assert (record["method"], record["path"], record["apiVersion"]) == ("POST", "/build", "1.47")
+    assert (record["method"], record["path"], record["apiVersion"]) == ("POST", "/commit", "1.47")
     assert daemon.lines == ["GET /v1.44/_ping"]
     # The connection stays usable.
     assert (await client.request("GET", "/_ping")).status == 200

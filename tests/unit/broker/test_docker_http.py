@@ -14,6 +14,7 @@ from modgudr.broker.docker.http import (
     Request,
     encode_chunk,
     encode_request,
+    encode_request_head,
     iter_body,
     read_body,
     read_request,
@@ -220,3 +221,16 @@ async def test_a_request_is_built_from_its_parts() -> None:
     assert parsed.path == "/v1.47/a b%?#:@/c"
     assert parsed.query == (("q", "x&y=ø"), ("e", ""))
     assert b"Content-Length" not in encode_request("GET", "/_ping")
+
+
+async def test_a_head_is_built_for_a_body_that_follows() -> None:
+    headers = [("Content-Type", "application/x-tar")]
+    built = encode_request_head("POST", "/v1.44/build", [("version", "1")], headers, 1024**3)
+    assert built == (
+        b"POST /v1.44/build?version=1 HTTP/1.1\r\nHost: docker\r\n"
+        b"Content-Type: application/x-tar\r\nConnection: close\r\n"
+        b"Content-Length: 1073741824\r\n\r\n"
+    )
+    parsed = await parse(built)
+    assert parsed.framing == 1024**3
+    assert encode_request_head("GET", "/_ping") == encode_request("GET", "/_ping")

@@ -364,6 +364,14 @@ def check_query(query: Iterable[tuple[str, str]]) -> Refusal | None:
     return None
 
 
+def default_limits(profile: Profile, ceiling: DockerCeiling) -> tuple[int, float]:
+    """The memory in bytes and the CPUs of a profile's containers and builds: the profile's own, or
+    the company's where it has none."""
+    memory = ceiling.memory if profile.memory is None else profile.memory
+    cpus = ceiling.cpus if profile.cpus is None else profile.cpus
+    return memory, cpus
+
+
 def check_create(body: bytes, ctx: CreateContext) -> CreatePlan | Refusal:
     """What the daemon gets for the client's `body`, or why it gets nothing."""
     try:
@@ -378,8 +386,7 @@ def check_create(body: bytes, ctx: CreateContext) -> CreatePlan | Refusal:
         pinned = pinned_image(profile, image).pinned
     except ProfileRefused as exc:
         return Refusal(403, "image", f"modgudr: {exc}")
-    cpus = ctx.ceiling.cpus if profile.cpus is None else profile.cpus
-    memory = ctx.ceiling.memory if profile.memory is None else profile.memory
+    memory, cpus = default_limits(profile, ctx.ceiling)
     limits = _Limits(profile, memory, round(cpus * 10**9))
     try:
         forwarded = cast("dict[str, object]", object_of(_BODY)(given, "", limits))
