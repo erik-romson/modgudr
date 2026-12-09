@@ -698,6 +698,7 @@ def test_a_broker_with_the_docker_front_gets_both_sockets_and_the_environment(
     assert doc["sandbox"]["network"]["allowUnixSockets"] == [world.facts.agent_socket, docker]
     assert doc["env"] == {
         "DOCKER_HOST": f"unix://{docker}",
+        "DOCKER_BUILDKIT": "0",
         "TESTCONTAINERS_RYUK_DISABLED": "true",
     }
     assert "Edit(**/.modgudr/**)" in doc["permissions"]["deny"]

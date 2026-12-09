@@ -171,7 +171,10 @@ one. Attach and exec start take the connection over with `101` and need `Connect
 `Upgrade: tcp`.
 
 **Requests.** A strict subset: a head of at most 16 KiB and 100 headers, and a body of at most
-1 MiB, with `Content-Length` or plain `chunked` framing (no chunk extensions or trailers).
+1 MiB, with `Content-Length` or plain `chunked` framing (no chunk extensions or trailers). The body
+of `POST /build` is the exception: it may have `docker.builds.maxContext` bytes, with at most
+30 seconds for each read and `timeoutMinutes` for the whole request. The connection closes after a
+build.
 
 **Versions.** Paths start with `/v1.44/` to `/v1.57/`; only `_ping` and `version` also work without
 a version. The broker reports the lower of 1.57 and the daemon's version. A newer or older version
@@ -184,8 +187,10 @@ is 400.
 | 400 | a malformed request or an unsupported API version |
 | 403 | refused: the session, the project file, the route, the body or the query |
 | 404 | no such image, or a container or exec instance that is not the session's |
-| 409 | a published host port is in use |
-| 413 | the request body is too large |
+| 408 | the build context stopped coming |
+| 409 | a published host port is in use, or a second build of the session while one runs |
+| 413 | the request body is too large, or a build context over `maxContext` |
+| 500 | the build context or `docker-builds.json` cannot be written, or the latter cannot be read |
 | 502 | the daemon cannot be reached or its answer is not usable |
 | 503 | the audit log cannot be written |
 

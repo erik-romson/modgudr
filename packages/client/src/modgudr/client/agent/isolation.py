@@ -326,6 +326,8 @@ def required_settings(facts: Facts, *, user_home: str) -> dict[str, object]:
         # A convenience for Docker clients, not a boundary: `check_settings` does not require it.
         settings["env"] = {
             "DOCKER_HOST": f"unix://{facts.docker_socket}",
+            # The broker serves the classic builder only; BuildKit gets 403.
+            "DOCKER_BUILDKIT": "0",
             # Testcontainers reads this one from the environment only.
             "TESTCONTAINERS_RYUK_DISABLED": "true",
         }

@@ -5,6 +5,7 @@ sandbox never gets the daemon's socket. The broker instead serves its own `docke
 Docker Engine API on it, and passes on only what your policy allows:
 
 - images that a profile lists, always by digest;
+- `docker build` for the build names that a profile lists, through the classic builder;
 - no mounts, no privileges, no host namespaces;
 - an internal network, with egress only to the hosts the profile names;
 - each Claude Code session sees and touches only its own containers;
@@ -36,6 +37,7 @@ docker:
   publishLan: false
   egressToTargets: false
   forwarderImage: docker.io/library/python:3.13-alpine@sha256:<64 hex>
+  builds: {maxContext: 512MiB, timeoutMinutes: 30, maxImages: 4}
 ```
 
 | Key | Meaning |
@@ -49,6 +51,7 @@ docker:
 | `publishLan` | default `false`: whether a profile may say `publish: lan` |
 | `egressToTargets` | default `false`: whether egress may name the host of a modgudr target |
 | `forwarderImage` | required, with a digest: runs the broker's forwarder containers and needs `python3` |
+| `builds` | without it, every build is refused. `maxContext` (the largest build context), `timeoutMinutes` (the longest build) and `maxImages` (build names that a session may hold, over all its profiles) are all required |
 
 ### 2. Your own file
 
@@ -77,6 +80,7 @@ scopes:
           ports: [8080, 9443]
           publish: loopback
           sealed: false
+          builds: ["phone-server:local", "phone-relay:local"]
 ```
 
 A **scope**'s `paths` are the directories Claude Code is started in. The match is exact, on the real
@@ -96,8 +100,8 @@ credential is never passed on.
 
 1. `modgudr-broker lint`, then restart the broker.
 2. `modgudr agent-setup claude` and install the managed settings as it prints. They let the sandbox
-   reach `docker.sock`, deny writes to every `.modgudr/` directory, and set `DOCKER_HOST` and
-   `TESTCONTAINERS_RYUK_DISABLED=true`.
+   reach `docker.sock`, deny writes to every `.modgudr/` directory, and set `DOCKER_HOST`,
+   `DOCKER_BUILDKIT=0` and `TESTCONTAINERS_RYUK_DISABLED=true`.
 3. Start a new Claude Code session in a directory that has profiles, and run `docker version`.
 
 `modgudr doctor` fails when `docker.sock` is missing. `modgudr doctor --agent claude` starts its
@@ -117,6 +121,7 @@ A profile says which images a session may run, and what their containers get.
 | `publish` | `loopback` | `loopback` or `lan` |
 | `sealed` | `false` | nothing but the image's own process runs: no `Env`, command, entrypoint or healthcheck at create, no exec, no attach with stdin |
 | `memory`, `cpus` | the ceiling's | at most the ceiling's |
+| `builds` | `[]` | the build names that `docker build -t` may use, each as `name:tag`; needs the ceiling's `builds`, and a `sealed` profile may not have it |
 
 Any other key is refused. The client may name an image by tag or by digest; the daemon always gets
 the profile's digest. When two profiles list one image, choose with
@@ -180,6 +185,62 @@ terminal: `docker ps -a --filter label=modgudr.role=exit`, then `docker logs`.
 A changed profile (a newly approved project file) gets new forwarders at the next create, and the
 open egress connections of its running containers end then.
 
+## Builds
+
+`docker build -t phone-server:local --target server .` works for a build name that a profile lists in
+`builds`. The Docker CLI must use the classic builder: the managed settings set `DOCKER_BUILDKIT=0`,
+and a client that asks for BuildKit gets 403. A build name is not the name or tag of one of the
+profile's images.
+
+The broker reads the Dockerfile and the build context itself and gives the daemon a new Dockerfile
+and a new tar. The daemon never gets what the client sent.
+
+**The Dockerfile.** Accepted: `FROM` (an image of the profile, by the name that `images` lists, or an
+earlier stage), `ARG`, `LABEL`, `COPY` (with `--from` and `--chown`), `RUN`, `CMD`, `ENTRYPOINT`,
+`HEALTHCHECK` (with its own flags), `ENV`, `USER`, `WORKDIR`, `EXPOSE`, `VOLUME` and `STOPSIGNAL`. A
+`# syntax=docker/dockerfile:1` line is allowed, other parser directives are not. Refused: `ADD`
+(use `COPY`), `ONBUILD`, `SHELL`, `MAINTAINER`, a heredoc in `COPY` or `RUN`, a variable in `FROM` or
+`--from`, a `LABEL` whose key starts with `modgudr.`, and a build argument that no `ARG` declares
+(also the `HTTP_PROXY` ones that the CLI adds when its config has `proxies`). A refusal names the
+line.
+
+**The build context.** It holds files, folders and symbolic links, and no more than `maxContext`
+bytes; add large folders to `.dockerignore`. Hard links, devices and FIFOs are refused, and the
+message names the path. `.dockerignore` at the root of the context applies.
+
+**What `RUN` can reach.** Only the profile's `egress` list, through the same forwarders as its
+containers, and nothing else: there is no `--network`, and `host`, `bridge` and another profile's
+network are refused. A `RUN` that downloads from a host that the profile does not list fails.
+
+**Images and cache end with the session.** A built image has no tag on the daemon; the broker keeps
+the name and finds the image again for `docker run`, `docker image inspect` and `docker rmi`. It and
+the cache go when the Claude Code session ends. The cache is not shared between sessions, so the first
+build of each session is slow. A session builds one image at a time: a second build gets 409.
+
+**What looks different.**
+
+- A name belongs to the session, so the last build of that name, by any sub-agent, wins. `docker run`
+  starts the newest image of the name.
+- `docker ps` shows a built image by its id, and the build output shows base images by id.
+- `docker rmi -f` is refused; repeat it without `-f`. `docker run $(docker build -q ...)` is refused
+  too, because the id that `-q` prints is not a name.
+- Your own `docker image prune` removes built images. Their names then give 404 until the next build.
+- `!` commands in Claude Code use the front too, so they build and run under the same rules.
+- `docker compose` still does not work.
+
+### Recipe: a Dockerfile for the sandbox
+
+1. Find the sites that the Dockerfile needs from the base image itself, not by a guess. The
+   package sources of the base image are in its files, for example
+   `docker run --rm docker.io/library/eclipse-temurin:25-jdk cat /etc/apt/sources.list.d/ubuntu.sources`.
+   Add each host, with `:443`, to the profile's `egress`.
+2. Pin each base image with its digest. This prints it:
+
+       docker buildx imagetools inspect docker.io/library/eclipse-temurin:25-jdk
+
+   Put the `Digest:` line in the profile's `images`, and write the image in `FROM` as the profile
+   lists it.
+
 ## Published ports
 
 `-p 8080:8080` needs `8080` in the profile's `ports`; `-p 8080` (Docker chooses the host port) does
@@ -197,9 +258,10 @@ finds nothing.
 
 The allowed requests are `_ping`, `version`, `info`; for containers create, list, inspect, start,
 stop, kill, wait, resize, logs, attach, exec and remove; for exec start, inspect and resize; and
-image pull, image inspect and the image list, for listed images only. Everything else gets 403, among them `build`,
+image pull, image inspect and the image list, for listed images only; `POST /build` and
+`DELETE /images/{name}` for the profile's build names. Everything else gets 403, among them
 `cp` (the archive endpoint), networks, volumes, events, restart, rename, update, pause, top and
-stats. So `docker build`, `docker cp` and `docker compose` do not work.
+stats. So `docker cp` and `docker compose` do not work.
 
 A create is refused when its body asks for more than this. The message names the keys.
 

@@ -58,9 +58,14 @@ Where the developer has enabled it, `DOCKER_HOST` is already set to the broker's
 the `docker` command works for what the developer's profiles allow. Do not change `DOCKER_HOST` and
 do not look for the daemon's own socket.
 
-- **Images come from profiles.** You cannot list them; a project's `.modgudr/docker.yaml` names its
-  own. Ask the developer when you need another image. No `build`, `cp`, `compose`, mounts, volumes
-  by name or networks of your own.
+- **Images come from profiles.** `docker images` lists the profile's images; a project's
+  `.modgudr/docker.yaml` names its own. Ask the developer when you need another image. No `cp`,
+  `compose`, mounts, volumes by name or networks of your own.
+- **`docker build` works for the profile's build names**: `docker build -t shop-server:local --target
+  server .` with a name from the profile's `builds`, and then `docker run shop-server:local`. Base
+  images must be the profile's. `RUN` reaches only the profile's egress. `ADD`, `ONBUILD`, `SHELL`
+  and hard links in the context are refused. Do not use `docker rmi -f` or `docker build -q` inside
+  `docker run`. Builds end with your session.
 - **Run scripts with `docker exec -i`**, which also is how files get into a container:
 
       docker exec -i db psql -U postgres < script.sql

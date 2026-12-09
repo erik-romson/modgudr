@@ -613,6 +613,7 @@ def test_the_docker_front_adds_its_socket_deny_rule_and_environment(layout: Layo
     assert "Edit(**/.modgudr/**)" in doc["permissions"]["deny"]
     assert doc["env"] == {
         "DOCKER_HOST": f"unix://{DOCKER}",
+        "DOCKER_BUILDKIT": "0",
         "TESTCONTAINERS_RYUK_DISABLED": "true",
     }
     del doc["env"]  # a convenience, not checked
